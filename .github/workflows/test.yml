@@ -20,3 +20,18 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest
+      # The real API, on a Python with no certificates of its own (python.org's on a new Mac): it must answer "wrong key".
+      - if: runner.os == 'macOS'
+        env:
+          SSL_CERT_FILE: /nonexistent
+          SSL_CERT_DIR: /nonexistent
+        run: |
+          python -c "
+          import dashboard, tempfile
+          api = dashboard.App(tempfile.mkdtemp() + '/t.db').api
+          try:
+              api.call('/api/my-channels', key='nope')
+          except dashboard.ApiError as e:
+              print(e.status, e)
+              assert e.status == 401
+          "

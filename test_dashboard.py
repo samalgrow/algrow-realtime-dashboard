@@ -254,7 +254,7 @@ class WholeProgram(unittest.TestCase):
     def test_unknown_channel_says_so(self):
         self.app.store.save_setting("key", "good")
         status, body = self.ask("/api/channels", {"channel": "@nobody"})
-        self.assertEqual((status, json.loads(body)["error"]), (400, "Channel not found"))
+        self.assertEqual((status, json.loads(body)["error"]), (400, "Couldn't find that channel. Try its @handle or a link to it."))
 
 
 if __name__ == "__main__":

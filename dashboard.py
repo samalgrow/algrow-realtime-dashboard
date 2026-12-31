@@ -479,7 +479,12 @@ class App:
         self.checker.wake.set()
 
     def add(self, text):
-        found = self.api.call("/api/channels/resolve", {"input": text})
+        try:
+            found = self.api.call("/api/channels/resolve", {"input": text})
+        except ApiError as e:
+            if e.status in (400, 404):
+                raise ApiError(e.status, "Couldn't find that channel. Try its @handle or a link to it.")
+            raise
         self.store.add_channel(found["channel_id"], found.get("channel_title") or text)
         self.store.run("UPDATE channels SET active = 1 WHERE id = ?", (found["channel_id"],))
         self.checker.wake.set()

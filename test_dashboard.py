@@ -188,7 +188,7 @@ class WholeProgram(unittest.TestCase):
         channel = self.app.store.rows("SELECT * FROM channels")[0]
         self.assertEqual(channel["title"], "=Mine")
         self.app.checker.check(channel)
-        self.assertEqual(sorted(StandIn.seen[-2:]), ["/api/channels/UCa/shorts?limit=30", "/api/channels/UCa/videos?limit=30"])
+        self.assertEqual(sorted(StandIn.seen[-2:]), ["/api/channels/UCa/shorts?limit=30&counts_only=1", "/api/channels/UCa/videos?limit=30&counts_only=1"])
         channel = self.app.store.rows("SELECT * FROM channels")[0]
         self.assertTrue(self.app.checker.full_due(channel))
         self.app.checker.check_everything(channel)
@@ -198,7 +198,7 @@ class WholeProgram(unittest.TestCase):
         self.app.store.run("UPDATE videos SET checked = checked - 600")
         StandIn.seen.clear()
         self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
-        self.assertEqual(sorted(StandIn.seen), ["/api/channels/UCa/shorts?limit=30", "/api/channels/UCa/videos?limit=30"])
+        self.assertEqual(sorted(StandIn.seen), ["/api/channels/UCa/shorts?limit=30&counts_only=1", "/api/channels/UCa/videos?limit=30&counts_only=1"])
         live = json.loads(self.ask("/api/live?hours=24")[1])
         self.assertEqual((live["h24"], len(live["hours"]), len(live["videos"])), (120, 24, 2))
         self.assertNotIn("good", json.dumps(live))
@@ -227,7 +227,7 @@ class WholeProgram(unittest.TestCase):
         self.app.store.record("UCa", [video(5)], int(time.time()), True)
         StandIn.seen.clear()
         self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
-        self.assertEqual(StandIn.seen, ["/api/channels/UCa/videos?limit=30"])
+        self.assertEqual(StandIn.seen, ["/api/channels/UCa/videos?limit=30&counts_only=1"])
 
     def test_a_huge_channel_stays_live_and_tries_a_shorter_list(self):
         self.app.store.save_setting("key", "good")

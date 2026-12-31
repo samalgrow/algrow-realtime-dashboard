@@ -223,7 +223,7 @@ class Algrow:
     def videos(self, channel_id, limit, tabs=("videos", "shorts")):
         """[{id, kind, title, published, views}] for the newest `limit` of each tab."""
         def read(tab):
-            rows = self.call(f"/api/channels/{channel_id}/{tab}?limit={limit}")[tab]
+            rows = self.call(f"/api/channels/{channel_id}/{tab}?limit={limit}&counts_only=1")[tab]
             # A row with no date only has YouTube's rounded count ("1.2M"), which would log views nobody watched.
             return [{"id": v["video_id"], "kind": "short" if tab == "shorts" else "long", "title": v.get("title") or "",
                      "published": to_seconds(v["published_at"]), "views": v["view_count"]}

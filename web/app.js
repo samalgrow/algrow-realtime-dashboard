@@ -56,7 +56,7 @@ function pick(group, chosen) {
   slide.style.transform = `translateX(${chosen.offsetLeft}px)`;
 }
 
-const thumb = (id) => `<img src="/picture/${esc(id)}.jpg" alt="" loading="lazy">`;
+const thumb = (id) => `<span class="pic"><img src="/picture/${esc(id)}.jpg" alt="" loading="lazy"></span>`;
 const videoCell = (v, under) => `<span class="video">${thumb(v.id)}<span><span class="strong cut">${esc(v.title)}</span>${under ? `<span class="quiet cut">${esc(under)}</span>` : ""}</span></span>`;
 const link = (v) => `https://www.youtube.com/${v.kind === "short" ? "shorts/" : "watch?v="}${encodeURIComponent(v.id)}`;
 
@@ -476,6 +476,7 @@ $("#bell").onclick = async () => {
 };
 $("#rekey").onclick = () => { state.rekey = true; show(); };
 sizes.observe($("#tabs"));
+document.addEventListener("load", (e) => { if (e.target.tagName === "IMG") e.target.hidden = false; }, true);
 const adder = $("#adder");
 $("#add").onclick = () => { $(".wrong", adder).hidden = true; adder.showModal(); $("input", adder).focus(); };
 adder.onclick = (e) => { if (e.target === adder) adder.close(); };
@@ -484,6 +485,8 @@ $("form", adder).onsubmit = async (e) => { e.preventDefault(); if (await send(e.
 document.addEventListener("error", (e) => {
   const img = e.target, n = Number(img.dataset?.again || 0);
   if (img.tagName !== "IMG") return;
+  img.hidden = true;
+  img.loading = "eager";  // a hidden picture is never "in sight"
   if (n < 6) setTimeout(() => { img.dataset.again = n + 1; img.src = `${img.src.split("?")[0]}?${n + 1}`; }, 5000);
 }, true);
 bell();

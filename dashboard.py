@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.client import HTTPException
@@ -43,6 +44,8 @@ NEWEST = 30               # one page of YouTube's own list
 EVERY_VIDEO = (5000, 1000, 200)  # 5000 is the most the API returns; less when a huge channel takes too long
 GAP = CHECK_EVERY * 2     # a longer silence means the dashboard was not running
 LOWER_COUNT_AFTER = 6 * HOUR
+SETTLING = 300
+TOO_SLOW = 45             # seconds after which a list that fails was too long, not unlucky
 LONGEST = 366 * 24 * HOUR  # the most one graph shows
 DAY = 24 * HOUR
 RISING, RISING_VIEWS = 3, 100  # a video is taking off at 3 times its usual hour, from 100 views an hour
@@ -177,7 +180,8 @@ class Store:
             db.execute("DROP TABLE old_videos")
             db.execute("COMMIT")
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:  # a full disk has already undone it
+                db.execute("ROLLBACK")
             raise
         db.execute("VACUUM")
 
@@ -225,7 +229,8 @@ class Store:
                 self._record(channel_id, found, now, full)
                 self.db.execute("COMMIT")
             except BaseException:
-                self.db.execute("ROLLBACK")
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
                 raise
             self.version += 1
 
@@ -258,7 +263,9 @@ class Store:
             if owner != channel_id and not old["active"]:
                 owner = channel_id  # two channels list it, and the one it was logged for is gone
             since, low, low_at = None, None, None
-            if views > old["views"]:
+            if views > old["views"] and owner == channel_id and first and now - first < SETTLING and (v["published"] or 0) < first:
+                pass  # the first two reads come seconds apart: a difference is YouTube's, not new views
+            elif views > old["views"]:
                 gain(owner, old["n"], views - old["views"], old["checked"], now)
             elif views < old["views"]:
                 # YouTube's servers disagree for a while, so a lower count is only believed once it stays. Then what
@@ -275,6 +282,7 @@ class Store:
             db.execute("""UPDATE videos SET channel_id = ?, title = ?, views = ?, checked = ?, lower_since = ?, lower_views = ?,
                           lower_at = ? WHERE n = ?""", (owner, v["title"], views, now, since, low, low_at, old["n"]))
         self._add(gains)
+        db.execute("DELETE FROM estimated_hours WHERE channel_id = ? AND hour > ?", (channel_id, now))  # a clock that ran fast
         if last and now - last > GAP:
             db.executemany("INSERT OR IGNORE INTO estimated_hours VALUES (?, ?)",
                            [(channel_id, hour) for hour in range(hour_of(last), now, HOUR)])
@@ -422,11 +430,11 @@ class Checker:
         size, when = self.sizes.get(channel["id"], (0, 0))
         if self.since(when) > DAY:
             size = 0  # the whole list gets another chance every day
+        started = time.monotonic()
         try:
             found = self.api.videos(channel["id"], EVERY_VIDEO[size])
-        except ApiError as e:
-            # Too slow for a huge channel, when the small check a moment ago did work: ask for less.
-            if (e.status == 0 or e.status >= 500) and self.since(channel["last_check"]) < GAP:
+        except ApiError:
+            if time.monotonic() - started > TOO_SLOW:  # a huge channel: ask for less
                 self.sizes[channel["id"]] = min(size + 1, len(EVERY_VIDEO) - 1), time.time()
             return
         self.store.record(channel["id"], found, int(time.time()), True)
@@ -472,6 +480,8 @@ class Checker:
                 self.no_picture[c["id"]] = time.time()
                 try:
                     self._save(folder / f"{c['id']}.jpg", self.api.call(f"/api/channels/{c['id']}/avatar", raw=True))
+                    if c["id"] not in have:
+                        self.store.version += 1  # so the page hears of it
                 except ApiError as e:
                     print(f"Picture of {c['title']}: {e}", flush=True)
         if not channels:
@@ -487,7 +497,7 @@ class Checker:
                         video = name[-15:-4]  # 001-<title>-<video id>.jpg
                         if video in part:
                             self._save(folder / f"{video}.jpg", pictures.read(name))
-            except (ApiError, BadZipFile) as e:
+            except (ApiError, BadZipFile, zlib.error) as e:
                 print(f"Pictures: {e}", flush=True)  # the log goes on without them
                 if getattr(e, "status", None) != 502:  # 502: none of these has a picture
                     return 300
@@ -535,7 +545,9 @@ class Views:
                               CASE WHEN c.last_check - v.checked BETWEEN 0 AND {BIG_FULL_EVERY + HOUR} THEN v.checked
                                    ELSE c.last_check END AS ends
                        FROM videos v JOIN channels c ON c.id = v.channel_id AND c.active = 1
-                       WHERE v.gained >= c.last_check - 60 * 3600)
+                       WHERE v.gained >= c.last_check - 60 * 3600
+                       -- A channel that stopped answering has no last 60 minutes.
+                       AND c.last_check > {int(time.time()) - BIG_FULL_EVERY - HOUR})
             SELECT v.*, {last(1)} AS h1, {last(24)} AS h24, {last(48)} AS h48
             FROM log l JOIN v ON v.n = l.video
             WHERE l.hour >= (SELECT MIN(ends) FROM v) - 49 * 3600 GROUP BY v.n""")
@@ -679,8 +691,9 @@ class Views:
                                              FROM videos v JOIN channels c ON c.id = v.channel_id""")}
         estimated = {(r["channel_id"], r["hour"]) for r in self.store.each("SELECT * FROM estimated_hours")}
         hour, when = None, ""
-        for i, r in enumerate(self.store.each(f"SELECT * FROM log WHERE hour >= ? AND hour < ? AND {of} ORDER BY hour, views DESC",
-                                              [start, end, *args])):
+        # A video saved since the names were read waits for the next download.
+        for i, r in enumerate(self.store.each(f"""SELECT * FROM log WHERE hour >= ? AND hour < ? AND video <= ? AND {of}
+                                                  ORDER BY hour, views DESC""", [start, end, max(names, default=0), *args])):
             if r["hour"] != hour:
                 hour = r["hour"]
                 when = datetime.fromtimestamp(hour).strftime("%Y-%m-%d %H:%M")
@@ -729,6 +742,12 @@ def handler(app, hosts):
     class Handler(BaseHTTPRequestHandler):
         # One connection for many requests, each answer sent in one piece.
         protocol_version, timeout, wbufsize, disable_nagle_algorithm = "HTTP/1.1", 120, 1 << 16, True
+
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except ConnectionError:
+                self.close_connection = True  # the page was closed
 
         def reply(self, body, kind="application/json", status=200, extra=(), keep="no-store"):
             body = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
@@ -865,8 +884,25 @@ def startup_file():
     return Path.home() / f".config/systemd/user/{NAME}.service"
 
 
+def installed_port():
+    """The port in the startup file: the first version didn't save it anywhere else."""
+    try:
+        found = re.search(r"--port\D{1,40}(\d+)", startup_file().read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return None
+    return int(found[1]) if found else None
+
+
 def stop(store, address):
-    """Stop the background copy, if there is one."""
+    """Stop the background copy, if there is one, also when it was on another port than `address`."""
+    ports = {store.setting("port"), installed_port()} - {None}
+    for old in {f"http://{store.setting('host') or '127.0.0.1'}:{port}" for port in ports} - {address}:
+        if running(old):
+            stop_at(store, old)
+    stop_at(store, address)
+
+
+def stop_at(store, address):
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/online.algrow.realtime-dashboard"], capture_output=True)
     elif os.name != "nt":
@@ -942,12 +978,13 @@ def main():
     ask.add_argument("--log", help="write what it says to this file")
     options = ask.parse_args()
     if options.log:
+        Path(options.log).parent.mkdir(parents=True, exist_ok=True)
         old = os.path.getsize(options.log) if os.path.exists(options.log) else 0
         sys.stdout = sys.stderr = open(options.log, "a" if old < 2_000_000 else "w", encoding="utf-8", buffering=1)
     elif hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # a title can hold letters this window can't show
     app = App(options.data)
-    options.port = options.port or int(app.store.setting("port") or 4747)
+    options.port = options.port or int(app.store.setting("port") or installed_port() or 4747)
     options.host = options.host or app.store.setting("host") or "127.0.0.1"
     address = f"http://{'localhost' if options.host == '127.0.0.1' else options.host}:{options.port}"
     if options.uninstall:

@@ -153,7 +153,10 @@ function rows(box, list, make = "a") {
       node.places[n].hidden = text === "";
     });
     set?.(node);
-    if (node === at) at = at.nextSibling; else box.insertBefore(node, at);
+    if (node === at) { at = at.nextSibling; continue; }
+    const focus = node.contains(document.activeElement) && document.activeElement;
+    box.insertBefore(node, at);
+    focus && focus.focus({ preventScroll: true });
   }
   for (const node of old.values()) node.remove();
 }
@@ -315,7 +318,7 @@ async function readLog() {
   const channel = state.channel, pages = state.log?.pages || 1, hours = [];
   let before = null, older = null;
   for (let i = 0; i < pages; i++) {
-    const from = midnight(dayOf((before || Date.now() / 1000) - 1), -6);
+    const from = midnight(dayOf((before || Date.now() / 1000) - 1), -7);
     const data = await ask(`/api/log?${query({ channel, before, from })}`);
     hours.push(...data.hours);
     older = before = data.older && from;
@@ -339,7 +342,7 @@ function show() {
   $("#checked").classList.toggle("wrong", !!error);
   $("#rekey").hidden = !error || !/key|plan|subscription/i.test(error);
   alerts(live);
-  if (state.tab !== "live") return;
+  if (state.tab !== "live") return log();
   $("#day").textContent = sinceDay(live);
   $("#picked").hidden = !state.dates;
   if (state.dates) {
@@ -463,7 +466,7 @@ document.addEventListener("scroll", () => {
     return;
   }
   const last = $(".videos", page)?.lastElementChild;
-  if (!last || state.live.videos_total <= state.videos || last.getBoundingClientRect().top > innerHeight + 1500) return;
+  if (!last || last.parentNode.children.length <= Math.min(state.videos, state.live.videos_total) || state.live.videos_total <= state.videos || last.getBoundingClientRect().top > innerHeight + 1500) return;
   state.videos += 120;
   refresh().catch(() => {});
 }, { capture: true, passive: true });
@@ -487,7 +490,7 @@ document.addEventListener("error", (e) => {
   if (img.tagName !== "IMG") return;
   img.hidden = true;
   img.loading = "eager";  // a hidden picture is never "in sight"
-  if (n < 6) setTimeout(() => { img.dataset.again = n + 1; img.src = `${img.src.split("?")[0]}?${n + 1}`; }, 5000);
+  setTimeout(() => { if (!img.isConnected) return; img.dataset.again = n + 1; img.src = `${img.src.split("?")[0]}?${n + 1}`; }, n < 6 ? 5000 : 300000);
 }, true);
 bell();
 tick();

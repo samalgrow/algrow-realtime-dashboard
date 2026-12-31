@@ -119,6 +119,12 @@ class Counting(unittest.TestCase):
         self.assertEqual(self.logged("both"), 800)
         self.assertEqual(self.store.rows("SELECT channel_id FROM videos WHERE id = 'both'")[0]["channel_id"], "UC2")
 
+    def test_a_new_channel_may_share_a_video_that_moved_on(self):
+        self.check(T0, video(5000, "both"))
+        self.store.add_channel("UC2", "Two")
+        self.store.record("UC2", [video(5300, "both")], T0 + 1800, False)
+        self.assertEqual(self.logged("both"), 300)
+
     def test_an_upload_found_late_keeps_its_first_views(self):
         self.check(T0, video(5000))
         self.check(T0 + 9 * HOUR, video(5000), full=False)  # asleep, then the small check comes first
@@ -255,6 +261,53 @@ class Counting(unittest.TestCase):
         self.assertEqual("".join(pieces).count("watch?v=v1"), 2499)
         self.assertEqual("".join(self.views().csv(None, T0, T0 + 10 * HOUR)).count("watch?v=v1"), 10)
 
+    def test_a_channel_that_stopped_answering_has_no_last_hour(self):
+        self.store.add_channel("UC2", "Two")
+        for n in range(30):
+            for channel, vid in (("UC1", "dead"), ("UC2", "alive")):
+                if channel == "UC2" or n < 5:
+                    self.store.record(channel, [video(5000 + 100 * n, vid)], T0 + n * HOUR, True)
+        with unittest.mock.patch("time.time", return_value=T0 + 29 * HOUR):
+            live = self.views().live(None, 48)
+        self.assertEqual([v["id"] for v in live["videos"]], ["alive"])
+        self.assertEqual({c["title"]: c["h1"] for c in live["channels"]}, {"One": 0, "Two": 100})
+
+    def test_two_first_reads_that_differ_are_not_new_views(self):
+        self.check(T0, video(5000), full=False)
+        self.check(T0 + 8, video(5040), video(7, "new", T0 + 2))
+        self.assertEqual((self.logged(), self.logged("new")), (0, 7))
+        self.check(T0 + 600, video(5100), video(9, "new", T0 + 2))
+        self.assertEqual((self.logged(), self.logged("new")), (60, 9))
+
+    def test_a_clock_that_ran_fast_leaves_no_marks(self):
+        self.check(T0, video(0))
+        self.check(T0 + 9 * HOUR, video(0))
+        self.check(T0 + 600, video(0))
+        self.assertEqual([r["hour"] for r in self.store.rows("SELECT hour FROM estimated_hours")], [T0])
+
+    def test_a_download_ignores_what_is_saved_meanwhile(self):
+        self.check(T0, video(0))
+        self.check(T0 + HOUR, video(5))
+        views, real = self.views(), self.store.each
+
+        def each(sql, args=()):
+            if "FROM log WHERE" in sql:
+                self.check(T0 + 2 * HOUR, video(9), video(50, "late", T0 + HOUR))
+            return real(sql, args)
+        with unittest.mock.patch.object(self.store, "each", each):
+            self.assertNotIn("late", "".join(views.csv(None)))
+        self.assertIn("late", "".join(views.csv(None)))
+
+    def test_the_old_port_is_found(self):
+        for text in ('ExecStart="/usr/bin/python3" "/x/dashboard.py" "--no-browser" "--port" "4748" "--host" "127.0.0.1"',
+                     "<string>--port</string>\n\t\t<string>4748</string>\n\t\t<string>--host</string>"):
+            file = Path(self.folder.name) / "startup"
+            file.write_text(text)
+            with unittest.mock.patch.object(dashboard, "startup_file", lambda: file):
+                self.assertEqual(dashboard.installed_port(), 4748)
+        with unittest.mock.patch.object(dashboard, "startup_file", lambda: Path(self.folder.name) / "none"):
+            self.assertIsNone(dashboard.installed_port())
+
     def test_picked_dates_show_only_those_hours(self):
         self.check(T0, video(5000), video(100, "v2"))
         for n in range(1, 60):
@@ -356,7 +409,7 @@ class WholeProgram(unittest.TestCase):
         self.app.checker.check_everything(channel)
         self.assertFalse(self.app.checker.full_due(self.app.store.rows("SELECT * FROM channels")[0]))
         StandIn.views += 60
-        self.app.store.run("UPDATE channels SET last_check = last_check - 600")
+        self.app.store.run("UPDATE channels SET last_check = last_check - 600, first_check = first_check - 4000")
         self.app.store.run("UPDATE videos SET checked = checked - 600")
         StandIn.seen.clear()
         self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
@@ -391,22 +444,6 @@ class WholeProgram(unittest.TestCase):
         self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
         self.assertEqual(StandIn.seen, ["/api/channels/UCa/videos?limit=30&counts_only=1"])
 
-    def test_a_huge_channel_stays_live_and_tries_a_shorter_list(self):
-        self.app.store.save_setting("key", "good")
-        self.app.store.add_channel("UCa", "Mine")
-        self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
-        channel = self.app.store.rows("SELECT * FROM channels")[0]
-        asked = []
-
-        def slow(channel_id, limit):
-            asked.append(limit)
-            raise dashboard.ApiError(504, "too slow")
-        with unittest.mock.patch.object(self.app.api, "videos", slow):
-            for _ in range(4):
-                self.app.checker.check_everything(channel)
-        self.assertEqual(asked, [5000, 1000, 200, 200])
-        self.assertIsNone(self.app.store.rows("SELECT error FROM channels")[0]["error"])
-
     def test_pictures_come_through_algrow_once_and_the_page_loads_nothing_else(self):
         self.app.store.save_setting("key", "good")
         self.app.store.add_channel("UCa", "Mine")
@@ -434,10 +471,25 @@ class WholeProgram(unittest.TestCase):
             text = (dashboard.WEB / name).read_text(encoding="utf-8")
             self.assertEqual(re.findall(r"(?:src|url|fetch|import)\W{1,3}https?://", text), [], name)
 
+    def test_a_huge_channel_is_asked_for_less(self):
+        self.app.store.save_setting("key", "good")
+        self.app.store.add_channel("UCa", "Mine")
+        self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
+        channel, asked = self.app.store.rows("SELECT * FROM channels")[0], []
+
+        def slow(channel_id, limit):
+            asked.append(limit)
+            raise dashboard.ApiError(502, "too slow")
+        with unittest.mock.patch.object(self.app.api, "videos", slow), unittest.mock.patch.object(dashboard, "TOO_SLOW", -1):
+            for _ in range(4):
+                self.app.checker.check_everything(channel)
+        self.assertEqual(asked, [5000, 1000, 200, 200])
+        self.assertIsNone(self.app.store.rows("SELECT error FROM channels")[0]["error"])
+
     def test_no_internet_does_not_shorten_the_list(self):
         self.app.store.save_setting("key", "good")
         self.app.store.add_channel("UCa", "Mine")
-        channel = {"id": "UCa", "title": "Mine", "avatar": None, "last_check": int(time.time()) - 5 * HOUR}
+        channel = {"id": "UCa", "title": "Mine", "avatar": None, "last_check": int(time.time())}
         with unittest.mock.patch.object(self.app.api, "videos", side_effect=dashboard.ApiError(0, "offline")), \
                 unittest.mock.patch("builtins.print"):
             for _ in range(5):

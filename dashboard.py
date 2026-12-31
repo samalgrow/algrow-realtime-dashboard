@@ -32,7 +32,7 @@ FULL_EVERY = HOUR         # every video, so old ones are logged by the hour too
 BIG_FULL_EVERY = 6 * HOUR  # the same for a channel with more than BIG videos
 BIG = 1000
 NEWEST = 30               # one page of YouTube's own list
-EVERY_VIDEO = 5000        # the most the API returns
+EVERY_VIDEO = (5000, 1000, 200)  # 5000 is the most the API returns; less when a huge channel takes too long
 GAP = CHECK_EVERY * 2     # a longer silence means the dashboard was not running
 LOWER_COUNT_AFTER = 6 * HOUR
 LONGEST = 366 * 24 * HOUR  # the most one graph shows
@@ -220,8 +220,8 @@ class Algrow:
                                   "then the Python folder, and double-click Install Certificates.command.")
             raise ApiError(0, "Can't reach Algrow. Check your internet connection.")
 
-    def videos(self, channel_id, limit):
-        """[{id, kind, title, published, views}] for the newest `limit` long videos and Shorts."""
+    def videos(self, channel_id, limit, tabs=("videos", "shorts")):
+        """[{id, kind, title, published, views}] for the newest `limit` of each tab."""
         def read(tab):
             rows = self.call(f"/api/channels/{channel_id}/{tab}?limit={limit}")[tab]
             # A row with no date only has YouTube's rounded count ("1.2M"), which would log views nobody watched.
@@ -229,54 +229,93 @@ class Algrow:
                      "published": to_seconds(v["published_at"]), "views": v["view_count"]}
                     for v in rows if v.get("published_at") and v.get("view_count") is not None]
         with ThreadPoolExecutor(2) as pool:
-            return [v for part in pool.map(read, ("videos", "shorts")) for v in part]
+            return [v for part in pool.map(read, tabs) for v in part]
 
 
 class Checker:
-    """Checks every channel, over and over, until the program is closed."""
+    """Checks every channel, over and over, until the program is closed.
+
+    Two loops: `newest` keeps the live numbers going every 10 minutes, and `everything` reads the full lists beside it,
+    which takes half a minute for a channel with hundreds of videos."""
 
     def __init__(self, store, api):
         self.store, self.api = store, api
         self.wake, self.running, self.next_check = threading.Event(), False, None
         self.tried = {}  # channel id: when it was last asked for, so one that fails also waits its 10 minutes
+        self.tried_full, self.sizes = {}, {}
+
+    def start(self):
+        for loop in (self.newest, self.everything):
+            threading.Thread(target=loop, daemon=True).start()
+
+    def channels(self):
+        return self.store.rows("SELECT * FROM channels WHERE active = 1") if self.store.setting("key") else []
+
+    def failed(self, channel, e):
+        """Say on the page why a channel wasn't read. One odd answer must not stop the log for the others."""
+        if not isinstance(e, ApiError):
+            print(f"{channel['title']}: {type(e).__name__}: {e}")
+        text = str(e) if isinstance(e, ApiError) else "This check didn't work. Trying again soon."
+        self.store.run("UPDATE channels SET error = ? WHERE id = ?", (text, channel["id"]))
 
     def check(self, channel):
-        now = self.tried[channel["id"]] = int(time.time())
+        """The newest videos. A channel with no Shorts (or only Shorts) is asked for the other kind once an hour."""
+        self.tried[channel["id"]] = time.time()
+        kinds = {r["kind"] for r in self.store.rows("SELECT DISTINCT kind FROM videos WHERE channel_id = ?",
+                                                    (channel["id"],))} if channel["last_full"] else None
+        tabs = [tab for tab, kind in (("videos", "long"), ("shorts", "short")) if not kinds or kind in kinds]
+        try:
+            self.store.record(channel["id"], self.api.videos(channel["id"], NEWEST, tabs), int(time.time()), False)
+        except Exception as e:
+            self.failed(channel, e)
+
+    def check_everything(self, channel):
+        """The channel's own numbers and every video. The live numbers go on without it, so a failure waits an hour."""
+        self.tried_full[channel["id"]] = time.time()
+        try:
+            about = self.api.call(f"/api/channels/{channel['id']}/about")["channel"]
+            self.store.run("UPDATE channels SET title = ?, avatar = ?, subscribers = ? WHERE id = ?",
+                           (about.get("title") or channel["title"], about.get("avatar_url") or channel["avatar"],
+                            (about.get("subscriber_count") or {}).get("raw"), channel["id"]))
+            size = self.sizes.get(channel["id"], 0)
+            found = self.api.videos(channel["id"], EVERY_VIDEO[size])
+            self.store.record(channel["id"], found, int(time.time()), True)
+        except ApiError as e:
+            if e.status == 0 or e.status >= 500:
+                self.sizes[channel["id"]] = min(self.sizes.get(channel["id"], 0) + 1, len(EVERY_VIDEO) - 1)
+        except Exception as e:
+            print(f"{channel['title']}: {type(e).__name__}: {e}")
+
+    def full_due(self, channel):
+        if not channel["last_check"]:
+            return False  # its newest videos come first
         count = self.store.rows("SELECT COUNT(*) AS n FROM videos WHERE channel_id = ?", (channel["id"],))[0]["n"]
         every = BIG_FULL_EVERY if count > BIG else FULL_EVERY
-        full = not channel["last_full"] or now - channel["last_full"] >= every - 60
-        try:
-            if full:
-                about = self.api.call(f"/api/channels/{channel['id']}/about")["channel"]
-                self.store.run("UPDATE channels SET title = ?, avatar = ?, subscribers = ? WHERE id = ?",
-                               (about.get("title") or channel["title"], about.get("avatar_url") or channel["avatar"],
-                                (about.get("subscriber_count") or {}).get("raw"), channel["id"]))
-            found = self.api.videos(channel["id"], EVERY_VIDEO if full else NEWEST)
-            self.store.record(channel["id"], found, int(time.time()), full)
-        except ApiError as e:
-            self.store.run("UPDATE channels SET error = ? WHERE id = ?", (str(e), channel["id"]))
-        except Exception as e:  # one odd answer must not stop the log for the other channels
-            print(f"{channel['title']}: {type(e).__name__}: {e}")
-            self.store.run("UPDATE channels SET error = ? WHERE id = ?",
-                           ("This check didn't work. Trying again soon.", channel["id"]))
+        if not channel["last_full"] and self.sizes.get(channel["id"]):
+            every = CHECK_EVERY  # the whole list was too slow: try the shorter one soon
+        return time.time() - max(channel["last_full"] or 0, self.tried_full.get(channel["id"], 0)) >= every
 
-    def loop(self):
+    def newest(self):
         while True:
             self.wake.clear()
             started = time.time()
-            if self.store.setting("key"):
-                # A channel just added is read now; the others keep their own 10 minutes.
-                due = [c for c in self.store.rows("SELECT * FROM channels WHERE active = 1")
-                       if max(c["last_check"] or 0, self.tried.get(c["id"], 0)) <= started - CHECK_EVERY + 30]
-                self.running = bool(due)
-                with ThreadPoolExecutor(4) as pool:
-                    list(pool.map(self.check, due))
-                self.running = False
-            active = self.store.rows("SELECT id, last_check FROM channels WHERE active = 1")
-            last = min((max(c["last_check"] or 0, self.tried.get(c["id"], 0)) for c in active), default=started)
+            # A channel just added is read now; the others keep their own 10 minutes.
+            due = [c for c in self.channels()
+                   if max(c["last_check"] or 0, self.tried.get(c["id"], 0)) <= started - CHECK_EVERY + 30]
+            self.running = bool(due)
+            with ThreadPoolExecutor(4) as pool:
+                list(pool.map(self.check, due))
+            self.running = False
+            last = min((max(c["last_check"] or 0, self.tried.get(c["id"], 0)) for c in self.channels()), default=started)
             wait = min(max(last + CHECK_EVERY - time.time(), 5), CHECK_EVERY)
             self.next_check = int(time.time() + wait)
             self.wake.wait(wait)
+
+    def everything(self):
+        while True:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(self.check_everything, [c for c in self.channels() if self.full_due(c)]))
+            time.sleep(5)
 
 
 class Views:
@@ -436,6 +475,7 @@ class App:
         for c in mine:
             self.store.add_channel(c["channel_id"], c["name"], c.get("avatar_url"), c.get("subscriber_count"))
         self.checker.tried.clear()
+        self.checker.tried_full.clear()
         self.checker.wake.set()
 
     def add(self, text):
@@ -534,7 +574,7 @@ def main():
     options = ask.parse_args()
     app = App(options.data)
     server = ThreadingHTTPServer((options.host, options.port), handler(app, {options.host, "localhost", "127.0.0.1"}))
-    threading.Thread(target=app.checker.loop, daemon=True).start()
+    app.checker.start()
     address = f"http://{'localhost' if options.host == '127.0.0.1' else options.host}:{options.port}"
     print(f"Your dashboard: {address}\nKeep this window open: it logs views while it runs. Ctrl+C stops it.", flush=True)
     if not options.no_browser:

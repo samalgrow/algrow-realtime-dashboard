@@ -44,7 +44,7 @@ Read the README first. I will paste my API key into the page myself, so don't as
 
 ## What it uses from your plan
 
-About 310 live lookups a day for each channel. Starter has 25,000 a day, so that is room for about 80 channels. See your limits at https://algrow.online/mcp-api/limits.
+About 200 live lookups a day for each channel, or about 310 if it posts both videos and Shorts. Starter has 25,000 a day, so that is room for at least 80 channels. See your limits at https://algrow.online/mcp-api/limits.
 
 ## Your data
 

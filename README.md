@@ -2,6 +2,8 @@
 
 All your YouTube channels on one live screen, with a log of the views every video got in every hour.
 
+![The dashboard with five channels: total views, a bar for every day and the top videos](docs/dashboard.png)
+
 YouTube Studio shows you one channel at a time. This shows all of them together:
 
 - **Live:** views in the last 60 minutes, 24 hours and 48 hours, for each channel and all of them added up

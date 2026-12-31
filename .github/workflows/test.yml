@@ -47,5 +47,35 @@ jobs:
           python dashboard.py --install --port 4801
           curl -sf http://localhost:4801/ | grep -q app.js
           python dashboard.py --port 4801 --no-browser | grep -q "already running"
-          python dashboard.py --uninstall --port 4801
+          python dashboard.py --uninstall
           ! curl -s http://localhost:4801/api/live
+      # A copy from the first day, with its log in the old shape, is updated in place: same port, same log.
+      - shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then export XDG_RUNTIME_DIR=/run/user/$(id -u); python() { /usr/bin/python3 "$@"; }; fi
+          python - <<'END'
+          import os, sqlite3
+          os.makedirs("data", exist_ok=True)
+          for name in os.listdir("data"):
+              if name.startswith("dashboard.db"): os.remove("data/" + name)
+          db = sqlite3.connect("data/dashboard.db")
+          db.executescript("""
+          CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT);
+          CREATE TABLE channels (id TEXT PRIMARY KEY, title TEXT, avatar TEXT, subscribers INTEGER, active INTEGER NOT NULL DEFAULT 1,
+              first_check INTEGER, last_check INTEGER, last_full INTEGER, error TEXT);
+          CREATE TABLE videos (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, published INTEGER,
+              views INTEGER NOT NULL, checked INTEGER NOT NULL, lower_since INTEGER);
+          CREATE TABLE hourly_views (video_id TEXT NOT NULL, hour INTEGER NOT NULL, channel_id TEXT NOT NULL, views INTEGER NOT NULL,
+              PRIMARY KEY (video_id, hour)) WITHOUT ROWID;
+          CREATE TABLE estimated_hours (channel_id TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY (channel_id, hour)) WITHOUT ROWID;
+          INSERT INTO settings VALUES ('port', '4802');
+          INSERT INTO channels VALUES ('UC1', 'Z\u00fcrich', NULL, 5, 1, 1798700000, 1798740000, 1798740000, NULL);
+          INSERT INTO videos VALUES ('abcdefghijk', 'UC1', 'long', 'T', 1, 900, 1798740000, NULL);
+          INSERT INTO hourly_views VALUES ('abcdefghijk', 1798736400, 'UC1', 321);""")
+          db.close()
+          END
+          python dashboard.py --install
+          curl -sf "http://localhost:4802/api/hour?hour=1798736400" | grep -q '"gained": 321'
+          python dashboard.py --uninstall
+          ! curl -s http://localhost:4802/api/live
+          cat data/dashboard.log

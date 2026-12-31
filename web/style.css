@@ -97,7 +97,10 @@ form .wrong { margin-top: 12px; }
 /* Videos and the log */
 .list { padding: 8px; display: flex; flex-direction: column; }
 .list > * { flex: none; }
+.list > div:has(> .empty) { flex: 1; display: grid; }
 .row { display: grid; align-items: center; gap: 16px; padding: 8px 16px; border-radius: 12px; width: 100%; text-align: left; text-decoration: none; }
+.videos > div:not(.titles), .log > div, .inside > div { content-visibility: auto; contain-intrinsic-size: auto 60px; }
+.row > .strong > [hidden] { display: none; }
 a.row:hover, button.row:hover { background: var(--fill-soft); }
 .videos .row { grid-template-columns: minmax(0, 1fr) 96px 96px 96px; min-height: 60px; }
 .videos.picked .row { grid-template-columns: minmax(0, 1fr) 96px 96px; }

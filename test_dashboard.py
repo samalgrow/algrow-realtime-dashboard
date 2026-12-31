@@ -1,7 +1,10 @@
 """python3 -m unittest: the counting rules, and the whole program against a stand-in for the API."""
+import http.client
 import io
 import json
+import random
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -30,7 +33,7 @@ class Counting(unittest.TestCase):
         self.store.add_channel("UC1", "One")
 
     def tearDown(self):
-        self.store.db.close()
+        self.store.close()
         self.folder.cleanup()
 
     def check(self, at, *found, full=True):
@@ -96,6 +99,161 @@ class Counting(unittest.TestCase):
         self.store.add_channel("UC1", "One")
         self.assertEqual(self.hours(), {T0: 100})
         self.assertEqual(self.store.rows("SELECT active FROM channels")[0]["active"], 0)
+
+    def logged(self, vid="v1"):
+        return sum(self.hours(vid).values())
+
+    def views(self):
+        return dashboard.Views(self.store, dashboard.Checker(self.store, None))
+
+    def test_a_video_two_channels_list_is_counted_once(self):
+        self.store.add_channel("UC2", "Two")
+        for n in range(8):
+            for channel in ("UC1", "UC2"):
+                shared = [video(5000 + 100 * n, "both")] + ([video(200 * n, "both-new", T0 + 300)] if n else [])
+                self.store.record(channel, shared, T0 + n * 600, True)
+        self.assertEqual((self.logged("both"), self.logged("both-new")), (700, 1400))
+        # The channel it is logged for is taken off: the other one goes on with it.
+        self.store.run("UPDATE channels SET active = 0 WHERE id = 'UC1'")
+        self.store.record("UC2", [video(5800, "both")], T0 + 8 * 600, True)
+        self.assertEqual(self.logged("both"), 800)
+        self.assertEqual(self.store.rows("SELECT channel_id FROM videos WHERE id = 'both'")[0]["channel_id"], "UC2")
+
+    def test_an_upload_found_late_keeps_its_first_views(self):
+        self.check(T0, video(5000))
+        self.check(T0 + 9 * HOUR, video(5000), full=False)  # asleep, then the small check comes first
+        self.check(T0 + 9 * HOUR + 60, video(5000), video(25000, "short", T0 + 2 * HOUR, "short"))
+        self.assertEqual(self.logged("short"), 25000)
+
+    def test_views_that_came_during_a_drop_are_not_lost(self):
+        count, true = 100000, 0
+        self.check(T0, video(count))
+        for n in range(1, 61):
+            count += 100 - (50000 if n == 5 else 0)
+            true += 100
+            self.check(T0 + n * 600, video(count))
+        self.assertAlmostEqual(self.logged(), true, delta=100)
+
+    def test_a_long_run_of_everything_adds_up(self):
+        """A month of random gaps, dips and failed checks: what is logged is what was gained, in every table."""
+        for seed in range(8):
+            rnd, now = random.Random(seed), T0
+            self.store.add_channel(f"UC{seed}x", "X")
+            true = {f"{seed}v{i}": rnd.randrange(10**6) for i in range(12)}
+            start = dict(true)
+            self.store.record(f"UC{seed}x", [video(n, v) for v, n in true.items()], now, True)
+            for step in range(700):
+                gap = rnd.choice([600] * 12 + [1200, 4000, 9 * HOUR, 30 * HOUR])
+                now += gap
+                for v in true:
+                    true[v] += rnd.randrange(1 + gap // 20)
+                if step == 300:
+                    true[f"{seed}new"], start[f"{seed}new"] = 777, 0
+                if rnd.random() < 0.1:
+                    continue  # this check failed
+                full = rnd.random() < 0.3 or step == 699
+                seen = [v for v in true if full or hash((seed, v)) % 3]
+                dip = 5 if rnd.random() < 0.05 and step < 690 else 0
+                self.store.record(f"UC{seed}x", [video(true[v] - dip, v, now - 900 if v.endswith("new") else T0 - HOUR * 99) for v in seen], now, full)
+            for v in true:
+                self.assertEqual(self.logged(v), true[v] - start[v], (seed, v))
+        sums = [self.store.rows(f"SELECT SUM(views) AS n FROM {t}")[0]["n"] for t in ("log", "log_days", "log_channels", "hourly_views")]
+        self.assertEqual(len(set(sums)), 1, sums)
+
+    def test_the_last_60_minutes_do_not_shrink_between_reads(self):
+        self.check(T0 - 40 * HOUR, video(0), video(0, "old"))
+        for n in range(1, 41 * 6):  # 600 an hour each; the old one is only read once an hour
+            at = T0 - 40 * HOUR + n * 600
+            self.check(at, video(100 * n), *([video(100 * n, "old")] if n % 6 == 0 else []))
+            if n > 200:
+                with unittest.mock.patch("time.time", return_value=at + 300):
+                    live = self.views().live(None, 48)
+                self.assertEqual({v["id"]: v["h1"] for v in live["videos"]}, {"v1": 600, "old": 600}, n)
+                self.assertEqual((live["h1"], live["h24"]), (1200, 28800))
+
+    def test_days_do_not_overlap_where_the_clock_is_half_an_hour_off(self):
+        self.check(T0, video(0))
+        for n in range(1, 100):
+            self.check(T0 + n * HOUR, video(100 * n))
+        midnight, day = T0 + 20 * HOUR + HOUR // 2, 24 * HOUR
+        with unittest.mock.patch("time.time", return_value=T0 + 99 * HOUR):
+            one, two, both = (self.views().live(None, 48, midnight + a * day, midnight + b * day) for a, b in ((0, 1), (1, 2), (0, 2)))
+            self.assertEqual((one["range"], two["range"], both["range"]), (2400, 2400, 4800))
+            self.assertEqual(sum(v["gained"] for v in both["videos"]), 4800)
+            self.assertEqual(len(self.views().log(None, midnight + day, midnight)["hours"]), 24)
+        with unittest.mock.patch("time.time", return_value=midnight + 60):  # just after midnight, only today
+            self.assertEqual(len(self.views().live(None, 48, midnight, midnight + day)["hours"]), 1)
+
+    def test_long_dates_use_days_and_still_add_up(self):
+        self.check(T0, video(0), video(0, "v2"))
+        for n in range(1, 24 * 12):
+            self.check(T0 + n * HOUR, video(7 * n), video(3 * n, "v2"))
+        with unittest.mock.patch("time.time", return_value=T0 + 24 * 12 * HOUR):
+            for a, b in ((0, 5), (3, 90), (13, 200), (24, 240), (1, 26)):
+                live = self.views().live(None, 48, T0 + a * HOUR, T0 + b * HOUR)
+                self.assertEqual([v["gained"] for v in live["videos"]], [7 * (b - a), 3 * (b - a)])
+                self.assertEqual(live["range"], 10 * (b - a))
+
+    def test_a_wrong_clock_or_a_slow_list_does_not_stop_a_channel(self):
+        checker, now = dashboard.Checker(self.store, None), time.time()
+        self.assertGreater(checker.since(now + 5 * HOUR), 10**8)
+        self.assertGreater(checker.since(None), 10**8)
+        self.assertLess(checker.since(now - 5, None, now + 5 * HOUR), 10)
+
+    def test_a_step_that_fails_is_tried_again(self):
+        done, checker = threading.Event(), dashboard.Checker(self.store, None)
+
+        def step():
+            step.n = getattr(step, "n", 0) + 1
+            if step.n > 2:
+                done.set()
+                return 999
+            raise sqlite3.OperationalError("database is locked")
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch("time.sleep"):
+            clock = iter(range(0, 10**6, 20))
+            with unittest.mock.patch("time.time", lambda: next(clock)):
+                threading.Thread(target=checker.keep, args=(step,), daemon=True).start()
+                self.assertTrue(done.wait(5))
+
+    def test_an_old_log_is_converted_and_adds_up(self):
+        path = Path(self.folder.name) / "old.db"
+        old = sqlite3.connect(path)
+        old.executescript("""
+            CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE channels (id TEXT PRIMARY KEY, title TEXT, avatar TEXT, subscribers INTEGER, active INTEGER NOT NULL DEFAULT 1,
+                first_check INTEGER, last_check INTEGER, last_full INTEGER, error TEXT);
+            CREATE TABLE videos (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, published INTEGER,
+                views INTEGER NOT NULL, checked INTEGER NOT NULL, lower_since INTEGER);
+            CREATE INDEX videos_channel ON videos (channel_id);
+            CREATE TABLE hourly_views (video_id TEXT NOT NULL, hour INTEGER NOT NULL, channel_id TEXT NOT NULL, views INTEGER NOT NULL,
+                PRIMARY KEY (video_id, hour)) WITHOUT ROWID;
+            CREATE INDEX hourly_lookup ON hourly_views (hour, channel_id, video_id, views);
+            CREATE TABLE estimated_hours (channel_id TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY (channel_id, hour)) WITHOUT ROWID;
+            INSERT INTO settings VALUES ('key', 'k');""")
+        old.execute("INSERT INTO channels VALUES ('UC1', 'One', NULL, 5, 1, ?, ?, ?, NULL)", (T0, T0 + 99 * HOUR, T0))
+        old.execute("INSERT INTO videos VALUES ('a', 'UC1', 'long', 'A', 1, 900, ?, NULL)", (T0 + 99 * HOUR,))
+        old.executemany("INSERT INTO hourly_views VALUES ('a', ?, 'UC1', ?)", [(T0 + n * HOUR, n + 1) for n in range(50)])
+        old.commit()
+        old.close()
+        with unittest.mock.patch("builtins.print"):
+            new = dashboard.Store(path)
+        self.assertEqual([r["views"] for r in new.rows("SELECT views FROM hourly_views WHERE video_id = 'a' ORDER BY hour")], list(range(1, 51)))
+        self.assertEqual(new.setting("key"), "k")
+        new.record("UC1", [video(1000, "a")], T0 + 99 * HOUR + 600, True)
+        self.assertEqual(new.rows("SELECT SUM(views) AS n FROM log_channels")[0]["n"], 1275 + 100)
+        new.close()
+        again = dashboard.Store(path)  # and only once
+        self.assertEqual(again.rows("SELECT COUNT(*) AS n FROM log")[0]["n"], 51)
+        again.close()
+
+    def test_the_spreadsheet_comes_in_pieces_and_has_every_row(self):
+        self.check(T0, video(0))
+        for n in range(1, 2500):
+            self.check(T0 + n * HOUR, video(n))
+        pieces = list(self.views().csv("UC1"))
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual("".join(pieces).count("watch?v=v1"), 2499)
+        self.assertEqual("".join(self.views().csv(None, T0, T0 + 10 * HOUR)).count("watch?v=v1"), 10)
 
     def test_picked_dates_show_only_those_hours(self):
         self.check(T0, video(5000), video(100, "v2"))
@@ -171,7 +329,7 @@ class WholeProgram(unittest.TestCase):
         for server in (self.api, self.server):
             server.shutdown()
             server.server_close()
-        self.app.store.db.close()
+        self.app.store.close()
         self.folder.cleanup()
 
     def ask(self, path, body=None, **headers):
@@ -265,8 +423,8 @@ class WholeProgram(unittest.TestCase):
             asked.append((path, body))
             return packed.getvalue() if body else b"face"
         with unittest.mock.patch.object(self.app.api, "call", call):
-            self.app.checker.get_pictures("UCa")
-            self.app.checker.get_pictures("UCa")
+            self.app.checker.get_pictures()
+            self.app.checker.get_pictures()
         self.assertEqual(asked, [("/api/channels/UCa/avatar", None),
                                  ("/api/youtube-scraper/thumbnails", {"video_ids": [vid], "size": "small"})])
         self.assertEqual(self.ask(f"/picture/{vid}.jpg"), (200, "thumb"))
@@ -275,6 +433,33 @@ class WholeProgram(unittest.TestCase):
         for name in ("index.html", "style.css", "app.js"):
             text = (dashboard.WEB / name).read_text(encoding="utf-8")
             self.assertEqual(re.findall(r"(?:src|url|fetch|import)\W{1,3}https?://", text), [], name)
+
+    def test_no_internet_does_not_shorten_the_list(self):
+        self.app.store.save_setting("key", "good")
+        self.app.store.add_channel("UCa", "Mine")
+        channel = {"id": "UCa", "title": "Mine", "avatar": None, "last_check": int(time.time()) - 5 * HOUR}
+        with unittest.mock.patch.object(self.app.api, "videos", side_effect=dashboard.ApiError(0, "offline")), \
+                unittest.mock.patch("builtins.print"):
+            for _ in range(5):
+                self.app.checker.check_everything(channel)
+        self.assertEqual(self.app.checker.sizes, {})
+
+    def test_a_cut_off_picture_does_not_stop_anything(self):
+        self.app.store.save_setting("key", "good")
+        with unittest.mock.patch("urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"")):
+            with self.assertRaises(dashboard.ApiError):
+                self.app.api.call("/x", raw=True)
+
+    def test_one_connection_serves_many_requests(self):
+        line = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        for path, status in (("/", 200), ("/app.js", 200), ("/api/live", 200), ("/picture/abcdefghijk.jpg", 404), ("/api/log", 200)):
+            line.request("GET", path)
+            reply = line.getresponse()
+            reply.read()
+            self.assertEqual((reply.status, reply.getheader("Cross-Origin-Resource-Policy")), (status, "same-origin"))
+        line.request("GET", "/hourly-views.csv")
+        self.assertTrue(line.getresponse().read().startswith("\ufeffhour (".encode()))
+        line.close()
 
     def test_other_sites_cannot_use_it(self):
         self.assertEqual(self.ask("/api/live", Host="evil.example")[0], 403)

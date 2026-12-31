@@ -64,7 +64,9 @@ About 200 live lookups a day for each channel, or about 310 if it posts both vid
 
 ## Your data
 
-Everything is in one file, `data/dashboard.db`, a normal SQLite database that also holds your API key. Don't share that file. Copy it to move your log to another computer.
+Everything is in the `data` folder: the log in `dashboard.db`, a normal SQLite database that also holds your API key, and the pictures. Don't share that folder. To move your log to another computer, stop the dashboard (`--uninstall`) and copy the whole folder.
+
+A year of a few busy channels takes about 100 MB.
 
 Removing a channel from the dashboard keeps its log. Add it again and it is all still there.
 

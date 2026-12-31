@@ -16,6 +16,8 @@ import os
 import plistlib
 import re
 import signal
+import socket
+import socketserver
 import sqlite3
 import ssl
 import subprocess
@@ -26,8 +28,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -41,7 +45,11 @@ NEWEST = 30               # one page of YouTube's own list
 EVERY_VIDEO = (5000, 1000, 200)  # 5000 is the most the API returns; less when a huge channel takes too long
 GAP = CHECK_EVERY * 2     # a longer silence means the dashboard was not running
 LOWER_COUNT_AFTER = 6 * HOUR
+SETTLING = 300
+TOO_SLOW = 45             # seconds after which a list that fails was too long, not unlucky
 LONGEST = 366 * 24 * HOUR  # the most one graph shows
+DAY = 24 * HOUR
+RISING, RISING_VIEWS = 3, 100  # a video is taking off at 3 times its usual hour, from 100 views an hour
 API = os.environ.get("ALGROW_API_URL", "https://api.algrow.online")
 WEB = Path(__file__).parent / "web"
 FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -59,18 +67,25 @@ CREATE TABLE IF NOT EXISTS channels (
     active INTEGER NOT NULL DEFAULT 1,   -- 0 = taken off the dashboard, its log is kept
     first_check INTEGER, last_check INTEGER, last_full INTEGER, error TEXT);
 CREATE TABLE IF NOT EXISTS videos (
-    id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, published INTEGER,
-    views INTEGER NOT NULL, checked INTEGER NOT NULL, lower_since INTEGER);
+    n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, channel_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT,
+    published INTEGER, views INTEGER NOT NULL, checked INTEGER NOT NULL,
+    lower_since INTEGER, lower_views INTEGER, lower_at INTEGER,  -- a count below `views`, until it is believed
+    gained INTEGER);                                             -- the last hour it got views in
 CREATE INDEX IF NOT EXISTS videos_channel ON videos (channel_id);
--- The log. hour = the hour's start, in seconds since 1970 (UTC).
-CREATE TABLE IF NOT EXISTS hourly_views (
-    video_id TEXT NOT NULL, hour INTEGER NOT NULL, channel_id TEXT NOT NULL, views INTEGER NOT NULL,
-    PRIMARY KEY (video_id, hour)) WITHOUT ROWID;
-DROP INDEX IF EXISTS hourly_channel;
-CREATE INDEX IF NOT EXISTS hourly_lookup ON hourly_views (hour, channel_id, video_id, views);
+-- The log. hour = the hour's start, in seconds since 1970 (UTC); video = videos.n.
+CREATE TABLE IF NOT EXISTS log (
+    hour INTEGER NOT NULL, video INTEGER NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (hour, video)) WITHOUT ROWID;
+-- The same views added up, so a long graph doesn't read the whole log. day = the UTC day's start.
+CREATE TABLE IF NOT EXISTS log_days (
+    day INTEGER NOT NULL, video INTEGER NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (day, video)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS log_channels (
+    hour INTEGER NOT NULL, channel_id TEXT NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (hour, channel_id)) WITHOUT ROWID;
 -- Hours the dashboard was not running for: their views are spread evenly, not measured.
 CREATE TABLE IF NOT EXISTS estimated_hours (
     channel_id TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY (channel_id, hour)) WITHOUT ROWID;
+-- For reading the log by hand.
+CREATE VIEW IF NOT EXISTS hourly_views AS
+    SELECT v.id AS video_id, l.hour, v.channel_id, l.views FROM log l JOIN videos v ON v.n = l.video;
 """
 
 
@@ -114,26 +129,86 @@ def to_seconds(iso):
 
 
 class Store:
-    """The database file. One connection behind one lock: a check writes in milliseconds."""
+    """The database file. One connection writes, behind a lock; pages read on their own, so neither waits for the other."""
 
     def __init__(self, path):
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock = threading.RLock()
-        self.pictures = path.parent / "pictures"  # thumbnails and channel pictures, <id>.jpg
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock, self.readers = threading.RLock(), []
+        self.pictures = self.path.parent / "pictures"  # thumbnails and channel pictures, <id>.jpg
         self.pictures.mkdir(exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False)
-        os.chmod(path, 0o600)  # it holds the API key
-        self.db.row_factory = sqlite3.Row
+        self.version = 1  # goes up with every change, so nothing is worked out twice
+        self.db = self._open()
+        os.chmod(self.path, 0o600)  # it holds the API key
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA synchronous = NORMAL")
+        old = self.db.execute("SELECT type FROM sqlite_master WHERE name = 'hourly_views'").fetchone()
+        if old and old["type"] == "table":
+            self._convert()
         self.db.executescript(SCHEMA)
 
+    def _open(self):
+        db = sqlite3.connect(self.path, check_same_thread=False, timeout=60, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA temp_store = MEMORY")
+        db.execute("PRAGMA cache_size = -32000")
+        return db
+
+    def _convert(self):
+        """A log from before 1 January 2027 took ten times the room. Nothing old goes until the new one adds up."""
+        print("Converting your log, once. This can take a minute...", flush=True)
+        db = self.db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.execute("DROP INDEX IF EXISTS videos_channel")
+            db.execute("ALTER TABLE videos RENAME TO old_videos")
+            db.execute("ALTER TABLE hourly_views RENAME TO old_log")
+            for statement in re.sub("--.*", "", SCHEMA).split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            db.execute("""INSERT INTO videos (id, channel_id, kind, title, published, views, checked, gained)
+                          SELECT id, channel_id, kind, title, published, views, checked, g.hour FROM old_videos
+                          LEFT JOIN (SELECT video_id, MAX(hour) AS hour FROM old_log GROUP BY 1) g ON g.video_id = id""")
+            db.execute("INSERT INTO log SELECT o.hour, v.n, o.views FROM old_log o JOIN videos v ON v.id = o.video_id ORDER BY 1, 2")
+            db.execute("INSERT INTO log_days SELECT hour - hour % 86400, video, SUM(views) FROM log GROUP BY 1, 2")
+            db.execute("""INSERT INTO log_channels SELECT l.hour, v.channel_id, SUM(l.views) FROM log l
+                          JOIN videos v ON v.n = l.video GROUP BY 1, 2""")
+            sums = [db.execute(f"SELECT COALESCE(SUM(views), 0) FROM {t}").fetchone()[0]
+                    for t in ("old_log", "log", "log_days", "log_channels")]
+            if len(set(sums)) != 1:
+                raise RuntimeError(f"the converted log doesn't add up: {sums}")
+            db.execute("DROP TABLE old_log")
+            db.execute("DROP TABLE old_videos")
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:  # a full disk has already undone it
+                db.execute("ROLLBACK")
+            raise
+        db.execute("VACUUM")
+
+    def close(self):
+        for db in [self.db, *self.readers]:
+            db.close()
+        self.readers = []
+
+    def each(self, sql, args=()):
+        """Rows one at a time, on a connection of its own."""
+        try:
+            db = self.readers.pop()
+        except IndexError:
+            db = self._open()
+        try:
+            yield from db.execute(sql, args)
+        finally:
+            self.readers.append(db)
+
     def rows(self, sql, args=()):
-        with self.lock:
-            return [dict(r) for r in self.db.execute(sql, args)]
+        return [dict(r) for r in self.each(sql, args)]
 
     def run(self, sql, args=()):
-        with self.lock, self.db:
+        with self.lock:
             self.db.execute(sql, args)
+            self.version += 1
 
     def setting(self, name):
         found = self.rows("SELECT value FROM settings WHERE name = ?", (name,))
@@ -149,44 +224,84 @@ class Store:
 
     def record(self, channel_id, found, now, full):
         """Save one check of a channel. `found` = [{id, kind, title, published, views}]."""
-        with self.lock, self.db:
-            channel = self.db.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
-            last = channel["last_check"]
-            known = {r["id"]: r for r in self.db.execute("SELECT * FROM videos WHERE channel_id = ?", (channel_id,))}
-            for v in found:
-                old = known.get(v["id"])
-                if old is None:
-                    # Uploaded since the last check: all its views are new. Anything older only sets the start.
-                    is_new = last and v["published"] and v["published"] >= last - HOUR
-                    if is_new:
-                        self._gain(channel_id, v["id"], v["views"], v["published"], now)
-                    self.db.execute("INSERT OR REPLACE INTO videos VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                                    (v["id"], channel_id, v["kind"], v["title"], v["published"], v["views"], now))
-                    continue
-                views, lower_since = v["views"], None
-                if views > old["views"]:
-                    self._gain(channel_id, v["id"], views - old["views"], old["checked"], now)
-                elif views < old["views"]:
-                    # YouTube's servers disagree for a while, so a lower count is only believed once it stays.
-                    lower_since = old["lower_since"] or now
-                    if now - lower_since >= LOWER_COUNT_AFTER:
-                        lower_since = None
-                    else:
-                        views = old["views"]
-                self.db.execute("UPDATE videos SET title = ?, views = ?, checked = ?, lower_since = ? WHERE id = ?",
-                                (v["title"], views, now, lower_since, v["id"]))
-            if last and now - last > GAP:
-                for hour in range(hour_of(last), now, HOUR):
-                    self.db.execute("INSERT OR IGNORE INTO estimated_hours VALUES (?, ?)", (channel_id, hour))
-            self.db.execute("""UPDATE channels SET first_check = COALESCE(first_check, ?), last_check = ?,
-                               last_full = CASE WHEN ? THEN ? ELSE last_full END, error = NULL WHERE id = ?""",
-                            (now, now, full, now, channel_id))
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self._record(channel_id, found, now, full)
+                self.db.execute("COMMIT")
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                raise
+            self.version += 1
 
-    def _gain(self, channel_id, video_id, views, start, end):
-        for hour, part in spread(views, start, end).items():
-            self.db.execute("""INSERT INTO hourly_views VALUES (?, ?, ?, ?)
-                               ON CONFLICT (video_id, hour) DO UPDATE SET views = views + excluded.views""",
-                            (video_id, hour, channel_id, part))
+    def _record(self, channel_id, found, now, full):
+        db = self.db
+        channel = db.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
+        first, last = channel["first_check"], channel["last_check"]
+        known, ids = {}, [v["id"] for v in found]
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            known.update((r["id"], r) for r in db.execute(
+                f"""SELECT v.*, c.active FROM videos v JOIN channels c ON c.id = v.channel_id
+                    WHERE v.id IN ({",".join("?" * len(part))})""", part))
+        gains = {}  # (channel, video, hour): views
+
+        def gain(owner, n, views, start, end):
+            for hour, part in spread(views, start, end).items():
+                gains[owner, n, hour] = gains.get((owner, n, hour), 0) + part
+
+        for v in {v["id"]: v for v in found}.values():
+            old, views = known.get(v["id"]), v["views"]
+            if old is None:
+                n = db.execute("INSERT INTO videos (id, channel_id, kind, title, published, views, checked) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                               (v["id"], channel_id, v["kind"], v["title"], v["published"], views, now)).lastrowid
+                # Uploaded since this channel's log began: all its views are new. Anything older only sets the start.
+                if last and v["published"] and v["published"] >= min(first, last - HOUR):
+                    gain(channel_id, n, views, v["published"], now)
+                continue
+            owner = old["channel_id"]
+            if owner != channel_id and not old["active"]:
+                owner = channel_id  # two channels list it, and the one it was logged for is gone
+            since, low, low_at = None, None, None
+            if views > old["views"] and owner == channel_id and first and now - first < SETTLING and (v["published"] or 0) < first:
+                pass  # the first two reads come seconds apart: a difference is YouTube's, not new views
+            elif views > old["views"]:
+                gain(owner, old["n"], views - old["views"], old["checked"], now)
+            elif views < old["views"]:
+                # YouTube's servers disagree for a while, so a lower count is only believed once it stays. Then what
+                # came on top of the lowest one is new.
+                since = old["lower_since"] or now
+                low, low_at = (views, now) if old["lower_views"] is None or views < old["lower_views"] \
+                    else (old["lower_views"], old["lower_at"])
+                if now - since >= LOWER_COUNT_AFTER:
+                    if views > low:
+                        gain(owner, old["n"], views - low, low_at, now)
+                    since = low = low_at = None
+                else:
+                    views = old["views"]
+            db.execute("""UPDATE videos SET channel_id = ?, title = ?, views = ?, checked = ?, lower_since = ?, lower_views = ?,
+                          lower_at = ? WHERE n = ?""", (owner, v["title"], views, now, since, low, low_at, old["n"]))
+        self._add(gains)
+        db.execute("DELETE FROM estimated_hours WHERE channel_id = ? AND hour > ?", (channel_id, now))  # a clock that ran fast
+        if last and now - last > GAP:
+            db.executemany("INSERT OR IGNORE INTO estimated_hours VALUES (?, ?)",
+                           [(channel_id, hour) for hour in range(hour_of(last), now, HOUR)])
+        db.execute("""UPDATE channels SET first_check = COALESCE(first_check, ?), last_check = ?,
+                      last_full = CASE WHEN ? THEN ? ELSE last_full END, error = NULL WHERE id = ?""",
+                   (now, now, full, now, channel_id))
+
+    def _add(self, gains):
+        days, channels, latest = {}, {}, {}
+        for (owner, n, hour), views in gains.items():
+            days[hour - hour % DAY, n] = days.get((hour - hour % DAY, n), 0) + views
+            channels[hour, owner] = channels.get((hour, owner), 0) + views
+            latest[n] = max(latest.get(n, 0), hour)
+        for table, key, rows in (("log", "hour, video", [(h, n, x) for (_, n, h), x in gains.items()]),
+                                 ("log_days", "day, video", [(*k, x) for k, x in days.items()]),
+                                 ("log_channels", "hour, channel_id", [(*k, x) for k, x in channels.items()])):
+            self.db.executemany(f"INSERT INTO {table} VALUES (?, ?, ?) ON CONFLICT ({key}) DO UPDATE SET views = views + excluded.views", rows)
+        self.db.executemany("UPDATE videos SET gained = ? WHERE n = ?", [(h, n) for n, h in latest.items()])
 
 
 class Algrow:
@@ -225,7 +340,7 @@ class Algrow:
                 answer = {}
             raise ApiError(e.code, answer.get("error") or "Algrow couldn't answer. Trying again soon.",
                            answer.get("code"))
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, HTTPException) as e:
             if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
                 raise ApiError(0, "Python on this computer has no security certificates. On a Mac, open Applications, "
                                   "then the Python folder, and double-click Install Certificates.command.")
@@ -237,8 +352,8 @@ class Algrow:
             rows = self.call(f"/api/channels/{channel_id}/{tab}?limit={limit}&counts_only=1")[tab]
             # A row with no date only has YouTube's rounded count ("1.2M"), which would log views nobody watched.
             return [{"id": v["video_id"], "kind": "short" if tab == "shorts" else "long", "title": v.get("title") or "",
-                     "published": to_seconds(v["published_at"]), "views": v["view_count"]}
-                    for v in rows if v.get("published_at") and v.get("view_count") is not None]
+                     "published": to_seconds(v["published_at"]), "views": int(v["view_count"])}
+                    for v in rows if v.get("video_id") and v.get("published_at") and v.get("view_count") is not None]
         with ThreadPoolExecutor(2) as pool:
             return [v for part in pool.map(read, tabs) for v in part]
 
@@ -246,70 +361,62 @@ class Algrow:
 class Checker:
     """Checks every channel, over and over, until the program is closed.
 
-    Two loops: `newest` keeps the live numbers going every 10 minutes, and `everything` reads the full lists beside it,
-    which takes half a minute for a channel with hundreds of videos."""
+    Three loops: `newest` keeps the live numbers going every 10 minutes, `everything` reads the full lists beside it,
+    which takes half a minute for a channel with hundreds of videos, and `pictures` fetches what the page shows."""
 
     def __init__(self, store, api):
         self.store, self.api = store, api
         self.wake, self.running, self.next_check = threading.Event(), False, None
         self.tried = {}  # channel id: when it was last asked for, so one that fails also waits its 10 minutes
-        self.tried_full, self.sizes = {}, {}
-        self.no_picture = set()
+        self.tried_full, self.sizes = {}, {}  # sizes: channel id -> (place in EVERY_VIDEO, since when)
+        self.no_picture = {}  # id: when it was last asked for
 
     def start(self):
-        for loop in (self.newest, self.everything):
-            threading.Thread(target=loop, daemon=True).start()
+        for step in (self.newest, self.everything, self.get_pictures):
+            threading.Thread(target=self.keep, args=(step,), daemon=True).start()
+
+    def keep(self, step):
+        """Run one loop's step for ever. Nothing that goes wrong in it may end the log."""
+        while True:
+            try:
+                pause = step()
+            except Exception as e:
+                print(f"{step.__name__}: {type(e).__name__}: {e}", flush=True)
+                pause = 30
+            # By the clock, not by a timer: a timer stands still while the computer sleeps.
+            until = time.time() + pause
+            while 0 < until - time.time() <= pause:
+                if step == self.newest and self.wake.wait(min(until - time.time(), 15)):
+                    break
+                if step != self.newest:
+                    time.sleep(min(max(until - time.time(), 0), 15))
 
     def channels(self):
         return self.store.rows("SELECT * FROM channels WHERE active = 1") if self.store.setting("key") else []
 
+    @staticmethod
+    def since(*times):
+        """Seconds since the latest of these. A time still to come means the clock was wrong then: long ago."""
+        now = time.time()
+        return now - max((t for t in times if t and t <= now + 60), default=0)
+
     def failed(self, channel, e):
-        """Say on the page why a channel wasn't read. One odd answer must not stop the log for the others."""
+        """Say on the page why a channel wasn't read."""
         if not isinstance(e, ApiError):
-            print(f"{channel['title']}: {type(e).__name__}: {e}")
+            print(f"{channel['title']}: {type(e).__name__}: {e}", flush=True)
         text = str(e) if isinstance(e, ApiError) else "This check didn't work. Trying again soon."
         self.store.run("UPDATE channels SET error = ? WHERE id = ?", (text, channel["id"]))
 
     def check(self, channel):
         """The newest videos. A channel with no Shorts (or only Shorts) is asked for the other kind once an hour."""
         self.tried[channel["id"]] = time.time()
-        kinds = {r["kind"] for r in self.store.rows("SELECT DISTINCT kind FROM videos WHERE channel_id = ?",
-                                                    (channel["id"],))} if channel["last_full"] else None
-        tabs = [tab for tab, kind in (("videos", "long"), ("shorts", "short")) if not kinds or kind in kinds]
         try:
+            kinds = {r["kind"] for r in self.store.rows("SELECT DISTINCT kind FROM videos WHERE channel_id = ?",
+                                                        (channel["id"],))} if channel["last_full"] else None
+            tabs = [tab for tab, kind in (("videos", "long"), ("shorts", "short")) if not kinds or kind in kinds]
             self.store.record(channel["id"], self.api.videos(channel["id"], NEWEST, tabs), int(time.time()), False)
         except Exception as e:
-            return self.failed(channel, e)
-        self.get_pictures(channel["id"])
-
-    def get_pictures(self, channel_id):
-        """Pictures come through Algrow and are kept here, so the page never loads one from YouTube. Each video that
-        has gained views (only those are shown) is asked for once, the channel's own picture once a day."""
-        folder = self.store.pictures
-        try:
-            face = folder / f"{channel_id}.jpg"
-            if not face.exists() or time.time() - face.stat().st_mtime > 24 * HOUR:
-                face.write_bytes(self.api.call(f"/api/channels/{channel_id}/avatar", raw=True))
-            ids = [r["video_id"] for r in self.store.rows(
-                "SELECT video_id FROM hourly_views WHERE channel_id = ? GROUP BY video_id ORDER BY MAX(hour) DESC", (channel_id,))]
-            missing = [v for v in ids if v not in self.no_picture and not (folder / f"{v}.jpg").exists()]
-            for i in range(0, len(missing), 100):
-                part = missing[i:i + 100]
-                try:
-                    packed = self.api.call("/api/youtube-scraper/thumbnails", {"video_ids": part, "size": "small"}, raw=True)
-                except ApiError as e:
-                    if e.status == 502:  # none of these has a picture
-                        self.no_picture.update(part)
-                        continue
-                    raise
-                self.no_picture.update(part)
-                with ZipFile(io.BytesIO(packed)) as pictures:
-                    for name in pictures.namelist():
-                        video = name[-15:-4]  # 001-<title>-<video id>.jpg
-                        if video in part:
-                            (folder / f"{video}.jpg").write_bytes(pictures.read(name))
-        except (ApiError, OSError, BadZipFile) as e:
-            print(f"Pictures: {e}")  # the log goes on without them
+            self.failed(channel, e)
 
     def check_everything(self, channel):
         """The channel's own numbers and every video. The live numbers go on without it, so a failure waits an hour."""
@@ -319,15 +426,19 @@ class Checker:
             self.store.run("UPDATE channels SET title = ?, avatar = ?, subscribers = ? WHERE id = ?",
                            (about.get("title") or channel["title"], about.get("avatar_url") or channel["avatar"],
                             (about.get("subscriber_count") or {}).get("raw"), channel["id"]))
-            size = self.sizes.get(channel["id"], 0)
+        except (ApiError, KeyError, AttributeError) as e:
+            print(f"{channel['title']}: {e}", flush=True)
+        size, when = self.sizes.get(channel["id"], (0, 0))
+        if self.since(when) > DAY:
+            size = 0  # the whole list gets another chance every day
+        started = time.monotonic()
+        try:
             found = self.api.videos(channel["id"], EVERY_VIDEO[size])
-            self.store.record(channel["id"], found, int(time.time()), True)
-            self.get_pictures(channel["id"])
-        except ApiError as e:
-            if e.status == 0 or e.status >= 500:
-                self.sizes[channel["id"]] = min(self.sizes.get(channel["id"], 0) + 1, len(EVERY_VIDEO) - 1)
-        except Exception as e:
-            print(f"{channel['title']}: {type(e).__name__}: {e}")
+        except ApiError:
+            if time.monotonic() - started > TOO_SLOW:  # a huge channel: ask for less
+                self.sizes[channel["id"]] = min(size + 1, len(EVERY_VIDEO) - 1), time.time()
+            return
+        self.store.record(channel["id"], found, int(time.time()), True)
 
     def full_due(self, channel):
         if not channel["last_check"]:
@@ -336,141 +447,220 @@ class Checker:
         every = BIG_FULL_EVERY if count > BIG else FULL_EVERY
         if not channel["last_full"] and self.sizes.get(channel["id"]):
             every = CHECK_EVERY  # the whole list was too slow: try the shorter one soon
-        return time.time() - max(channel["last_full"] or 0, self.tried_full.get(channel["id"], 0)) >= every
+        return self.since(channel["last_full"], self.tried_full.get(channel["id"])) >= every
 
     def newest(self):
-        while True:
-            self.wake.clear()
-            started = time.time()
-            # A channel just added is read now; the others keep their own 10 minutes.
-            due = [c for c in self.channels()
-                   if max(c["last_check"] or 0, self.tried.get(c["id"], 0)) <= started - CHECK_EVERY + 30]
-            self.running = bool(due)
+        self.wake.clear()
+        # A channel just added is read now; the others keep their own 10 minutes.
+        due = [c for c in self.channels() if self.since(c["last_check"], self.tried.get(c["id"])) >= CHECK_EVERY - 30]
+        self.running = bool(due)
+        try:
             with ThreadPoolExecutor(4) as pool:
                 list(pool.map(self.check, due))
+        finally:
             self.running = False
-            last = min((max(c["last_check"] or 0, self.tried.get(c["id"], 0)) for c in self.channels()), default=started)
-            wait = min(max(last + CHECK_EVERY - time.time(), 5), CHECK_EVERY)
-            self.next_check = int(time.time() + wait)
-            self.wake.wait(wait)
+        waited = max((self.since(c["last_check"], self.tried.get(c["id"])) for c in self.channels()), default=0)
+        pause = min(max(CHECK_EVERY - waited, 5), CHECK_EVERY)
+        self.next_check = int(time.time() + pause)
+        return pause
 
     def everything(self):
-        for c in self.channels():
-            self.get_pictures(c["id"])
-        while True:
-            with ThreadPoolExecutor(2) as pool:
-                list(pool.map(self.check_everything, [c for c in self.channels() if self.full_due(c)]))
-            time.sleep(5)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(self.check_everything, [c for c in self.channels() if self.full_due(c)]))
+        return 5
+
+    def get_pictures(self):
+        """Pictures come through Algrow and are kept here, so the page never loads one from YouTube: every channel's
+        own, once a day, and one for each video that has gained views (only those are shown)."""
+        folder, have = self.store.pictures, {}
+        for f in os.scandir(self.store.pictures):
+            have[f.name[:-4]] = f.stat().st_mtime
+        channels = self.channels()
+        for c in channels:
+            if self.since(have.get(c["id"])) > DAY and self.since(self.no_picture.get(c["id"])) > HOUR:
+                self.no_picture[c["id"]] = time.time()
+                try:
+                    self._save(folder / f"{c['id']}.jpg", self.api.call(f"/api/channels/{c['id']}/avatar", raw=True))
+                    if c["id"] not in have:
+                        self.store.version += 1  # so the page hears of it
+                except ApiError as e:
+                    print(f"Picture of {c['title']}: {e}", flush=True)
+        if not channels:
+            return 5
+        missing = [r["id"] for r in self.store.each("SELECT id FROM videos WHERE gained IS NOT NULL ORDER BY gained DESC")
+                   if r["id"] not in have and self.since(self.no_picture.get(r["id"])) > DAY]
+        for i in range(0, len(missing), 100):
+            part = missing[i:i + 100]
+            try:
+                packed = self.api.call("/api/youtube-scraper/thumbnails", {"video_ids": part, "size": "small"}, raw=True)
+                with ZipFile(io.BytesIO(packed)) as pictures:
+                    for name in pictures.namelist():
+                        video = name[-15:-4]  # 001-<title>-<video id>.jpg
+                        if video in part:
+                            self._save(folder / f"{video}.jpg", pictures.read(name))
+            except (ApiError, BadZipFile, zlib.error) as e:
+                print(f"Pictures: {e}", flush=True)  # the log goes on without them
+                if getattr(e, "status", None) != 502:  # 502: none of these has a picture
+                    return 300
+            self.no_picture.update((v, time.time()) for v in part)
+        return 5
+
+    @staticmethod
+    def _save(file, data):
+        """Whole or not at all: the page may ask for it this moment."""
+        part = file.with_suffix(".part")
+        part.write_bytes(data)
+        os.replace(part, file)
 
 
 class Views:
-    """What the page shows, read from the log."""
+    """What the page shows, read from the log. Answers are kept until the log changes."""
 
     def __init__(self, store, checker):
         self.store, self.checker = store, checker
+        self.lock, self.kept, self.kept_version = threading.Lock(), {}, 0
+        self.asked = 0  # when a page last asked for something
 
-    def live(self, channel_id, hours, start=None, end=None):
+    def once(self, key, work):
+        """`work()`, or its last answer while nothing has changed."""
+        with self.lock:
+            if self.kept_version != self.store.version or len(self.kept) > 60:
+                self.kept, self.kept_version = {}, self.store.version
+            if key not in self.kept:
+                self.kept[key] = work()
+            return self.kept[key]
+
+    def get_ready(self):
+        """Work out the page's numbers right after a check, so the next click doesn't wait for it."""
+        if time.time() - self.asked < 300 and self.kept_version != self.store.version and not self.checker.running:
+            self.once("latest", self._latest)
+        return 1
+
+    def _latest(self):
+        """Every video's last 1, 24 and 48 hours. They end when that video was last read, not now: one that is read once
+        an hour would seem to lose views in between. A video that is no longer listed ends with its channel."""
+        def last(n):
+            return f"SUM(l.views * MIN(1.0, MAX(0.0, (l.hour + 3600 - v.ends + {n} * 3600) / 3600.0)))"
+        videos = self.store.rows(f"""
+            WITH v AS (SELECT v.n, v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.published, v.views, c.first_check,
+                              CASE WHEN c.last_check - v.checked BETWEEN 0 AND {BIG_FULL_EVERY + HOUR} THEN v.checked
+                                   ELSE c.last_check END AS ends
+                       FROM videos v JOIN channels c ON c.id = v.channel_id AND c.active = 1
+                       WHERE v.gained >= c.last_check - 60 * 3600
+                       -- A channel that stopped answering has no last 60 minutes.
+                       AND c.last_check > {int(time.time()) - BIG_FULL_EVERY - HOUR})
+            SELECT v.*, {last(1)} AS h1, {last(24)} AS h24, {last(48)} AS h48
+            FROM log l JOIN v ON v.n = l.video
+            WHERE l.hour >= (SELECT MIN(ends) FROM v) - 49 * 3600 GROUP BY v.n""")
+        channels = {}
+        for v in videos:
+            sums = channels.setdefault(v["channel_id"], [0, 0, 0])
+            for i, k in enumerate(("h1", "h24", "h48")):
+                sums[i] += v[k]
+            # How many times its usual hour (the day before this one) it runs at, once there are 6 hours to say so.
+            usual_hours = min(23, (v["ends"] - HOUR - max(v.pop("first_check"), v["published"] or 0)) / HOUR)
+            before = v["h24"] - v["h1"]
+            v["times"] = round(v["h1"] * usual_hours / before, 1) if usual_hours >= 6 and before > 0 else None
+            v["h1"], v["h24"] = round(v["h1"]), round(v["h24"])
+            del v["n"], v["ends"], v["h48"]
+        videos = [v for v in videos if v["h24"] > 0]
+        videos.sort(key=lambda v: (-v["h1"], -v["h24"], v["id"]))
+        return videos, {c: [round(x) for x in sums] for c, sums in channels.items()}
+
+    def live(self, channel_id, hours, start=None, end=None, limit=None):
         """The last `hours` hours, or the hours from `start` up to `end` for dates the user picked."""
-        now = int(time.time())
-        this_hour, passed = hour_of(now), (now % HOUR) / HOUR
-        channels = self.store.rows("""SELECT id, title, avatar, subscribers, first_check, last_check, error
-                                      FROM channels WHERE active = 1 ORDER BY title COLLATE NOCASE""")
-        log = self.store.rows("""SELECT h.channel_id, h.hour, SUM(h.views) AS views FROM hourly_views h
-                                 JOIN channels c ON c.id = h.channel_id AND c.active = 1
-                                 WHERE h.hour >= ? GROUP BY 1, 2""", (this_hour - 168 * HOUR,))
-        by_channel = {c["id"]: {} for c in channels}
-        for r in log:
-            by_channel[r["channel_id"]][r["hour"]] = r["views"]
-
-        def last(by_hour, n):
-            """The last n hours up to this minute: the oldest hour counts for the part still inside."""
-            return round(sum(by_hour.get(this_hour - i * HOUR, 0) for i in range(n))
-                         + by_hour.get(this_hour - n * HOUR, 0) * (1 - passed))
-
-        for c in channels:
-            c["avatar"] = (self.store.pictures / f"{c['id']}.jpg").exists()
-            mine = by_channel[c["id"]]
-            c["h1"] = last(mine, 1)
-        picked = [c for c in channels if channel_id in (None, c["id"])]
-        total = {}
-        for c in picked:
-            for hour, views in by_channel[c["id"]].items():
-                total[hour] = total.get(hour, 0) + views
-        marks = ",".join("?" * len(picked))
-        ids = [c["id"] for c in picked]
-        estimated = {r["hour"] for r in self.store.rows(
-            f"SELECT DISTINCT hour FROM estimated_hours WHERE channel_id IN ({marks})", ids)}
-        since = min((c["first_check"] for c in picked if c["first_check"]), default=None)
+        now = self.asked = int(time.time())
+        this_hour = hour_of(now)
         first, stop = this_hour - (hours - 1) * HOUR, this_hour + HOUR
         if start is not None:
+            # Whole hours, both ends rounded up: where the clock is half an hour off, two days still don't overlap.
             stop = min(hour_of(end + HOUR - 1), stop)
-            first = max(hour_of(start), stop - LONGEST)
-            total = {r["hour"]: r["views"] for r in self.store.rows(
-                f"""SELECT hour, SUM(views) AS views FROM hourly_views
-                    WHERE hour >= ? AND hour < ? AND channel_id IN ({marks}) GROUP BY hour""", [first, stop, *ids])}
-        videos = self._videos(ids, marks, this_hour, passed) if start is None else self._top(ids, marks, first, stop)
+            first = max(min(hour_of(start + HOUR - 1), stop - HOUR), stop - LONGEST)
+        answer = self.once(("live", channel_id, first, stop, start is None),
+                           lambda: self._live(channel_id, first, stop, start is not None))
+        return {**answer, "videos": answer["videos"][:limit], "now": now,
+                "checking": self.checker.running, "next_check": self.checker.next_check}
+
+    def _live(self, channel_id, first, stop, picked_dates):
+        videos, sums = self._latest_once()
+        channels = self.store.rows("""SELECT id, title, subscribers, first_check, last_check, error
+                                      FROM channels WHERE active = 1 ORDER BY title COLLATE NOCASE""")
+        for c in channels:
+            c["avatar"] = (self.store.pictures / f"{c['id']}.jpg").exists()
+            c["h1"] = sums.get(c["id"], [0])[0]
+        picked = [c for c in channels if channel_id in (None, c["id"])]
+        ids = [c["id"] for c in picked]
+        marks = ",".join("?" * len(ids))
+        total = {r["hour"]: r["views"] for r in self.store.each(
+            f"""SELECT hour, SUM(views) AS views FROM log_channels
+                WHERE hour >= ? AND hour < ? AND channel_id IN ({marks}) GROUP BY hour""", [first, stop, *ids])}
+        estimated = {r["hour"] for r in self.store.each(
+            f"SELECT DISTINCT hour FROM estimated_hours WHERE channel_id IN ({marks}) AND hour >= ? AND hour < ?", [*ids, first, stop])}
+        since = min((c["first_check"] for c in picked if c["first_check"]), default=None)
+        shown = self._top(channel_id, first, stop) if picked_dates else \
+            [v for v in videos if channel_id in (None, v["channel_id"])]
         return {
-            "has_key": bool(self.store.setting("key")), "now": now, "since": since, "channels": channels,
-            "checking": self.checker.running, "next_check": self.checker.next_check,
+            "version": self.store.version, "has_key": bool(self.store.setting("key")), "since": since, "channels": channels,
             "last_check": max((c["last_check"] or 0 for c in picked), default=0) or None,
-            **{f"h{n}": sum(last(by_channel[c["id"]], n) for c in picked) for n in (1, 24, 48)},
-            "range": sum(total.values()) if start is not None else None,
+            **{f"h{n}": sum(sums.get(c, [0, 0, 0])[i] for c in ids) for i, n in enumerate((1, 24, 48))},
+            "range": sum(total.values()) if picked_dates else None,
             "hours": [{"hour": h, "views": total.get(h, 0), "estimated": h in estimated,
-                       "before": since is None or h + HOUR <= since}
-                      for h in range(first, stop, HOUR)],
-            "videos": videos,
+                       "before": since is None or h + HOUR <= since} for h in range(first, stop, HOUR)],
+            "videos": shown, "videos_total": len(shown),
+            "rising": [v for v in videos if (v["times"] or 0) >= RISING and v["h1"] >= RISING_VIEWS],
         }
 
-    def _top(self, ids, marks, first, stop):
-        """Every video with views in the hours picked, the most first."""
+    def _latest_once(self):
+        # Called inside `once`, which already holds the lock (that is also why this isn't `once`).
+        if "latest" not in self.kept:
+            self.kept["latest"] = self._latest()
+        return self.kept["latest"]
+
+    def _of(self, channel_id):
+        """The videos to count: one channel's, or those of every channel on the dashboard."""
+        if channel_id:
+            return "video IN (SELECT n FROM videos WHERE channel_id = ?)", [channel_id]
+        if self.store.rows("SELECT 1 FROM channels WHERE active = 0 LIMIT 1"):
+            return "video IN (SELECT n FROM videos WHERE channel_id IN (SELECT id FROM channels WHERE active = 1))", []
+        return "1", []
+
+    def _top(self, channel_id, first, stop):
+        """Every video with views in the hours picked, the most first. Whole days come added up."""
+        of, args = self._of(channel_id)
+        day, last_day = first + -first % DAY, stop - stop % DAY
+        if day >= last_day:
+            day = last_day = stop
         return self.store.rows(f"""
-            SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.views, h.gained
-            FROM (SELECT video_id, SUM(views) AS gained FROM hourly_views
-                  WHERE hour >= ? AND hour < ? AND channel_id IN ({marks}) GROUP BY video_id) h
-            JOIN videos v ON v.id = h.video_id JOIN channels c ON c.id = v.channel_id
-            ORDER BY h.gained DESC, v.id""", [first, stop, *ids])
+            SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.views, g.gained FROM (
+                SELECT video, SUM(views) AS gained FROM (
+                    SELECT video, views FROM log WHERE hour >= ? AND hour < ? AND {of}
+                    UNION ALL SELECT video, views FROM log_days WHERE day >= ? AND day < ? AND {of}
+                    UNION ALL SELECT video, views FROM log WHERE hour >= ? AND hour < ? AND {of}) GROUP BY video) g
+            JOIN videos v ON v.n = g.video JOIN channels c ON c.id = v.channel_id
+            ORDER BY g.gained DESC, v.id""", [first, day, *args, day, last_day, *args, last_day, stop, *args])
 
-    def _videos(self, ids, marks, this_hour, passed):
-        """Every video with views in the last 24 hours, the fastest in the last 60 minutes first."""
-        rows = self.store.rows(f"""
-            SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.published, v.views, c.first_check,
-                   SUM(CASE h.hour WHEN ? THEN h.views WHEN ? THEN h.views * ? ELSE 0 END) AS h1,
-                   SUM(CASE WHEN h.hour = ? THEN h.views * ? ELSE h.views END) AS h24,
-                   SUM(CASE WHEN h.hour BETWEEN ? AND ? THEN h.views ELSE 0 END) AS before
-            FROM hourly_views h JOIN videos v ON v.id = h.video_id JOIN channels c ON c.id = v.channel_id
-            WHERE h.hour >= ? AND h.channel_id IN ({marks}) GROUP BY v.id ORDER BY h1 DESC, h24 DESC""",
-            [this_hour, this_hour - HOUR, 1 - passed, this_hour - 24 * HOUR, 1 - passed,
-             this_hour - 24 * HOUR, this_hour - 2 * HOUR, this_hour - 24 * HOUR, *ids])
-        for v in rows:
-            v["h1"], v["h24"] = round(v["h1"]), round(v["h24"])
-            # How many times its usual hour (the day before this one) the video runs at, once there are 6 hours to say so.
-            began = max(v.pop("first_check"), v["published"] or 0)
-            usual_hours = min(23, (this_hour - HOUR - began) / HOUR)
-            before = v.pop("before")
-            v["times"] = round(v["h1"] * usual_hours / before, 1) if usual_hours >= 6 and before > 0 else None
-        return rows
-
-    def log(self, channel_id, before, days=7):
+    def log(self, channel_id, before, start=None, days=7):
         """Hours newest first: views, the video that gained most, and whether the hour was measured."""
-        end = before or hour_of(int(time.time())) + HOUR
-        # From a midnight, so a day is never split over two pages and its total is the whole day's.
-        start = hour_of(int(datetime.fromtimestamp(end - days * 24 * HOUR).replace(hour=0, minute=0).timestamp()))
-        where, args = ("AND h.channel_id = ?", [channel_id]) if channel_id else ("", [])
-        rows = self.store.rows(f"""
-            SELECT hour, views, videos, id, title, gained FROM (
-                SELECT h.hour, h.video_id AS id, v.title, h.views AS gained,
-                       SUM(h.views) OVER (PARTITION BY h.hour) AS views, COUNT(*) OVER (PARTITION BY h.hour) AS videos,
-                       ROW_NUMBER() OVER (PARTITION BY h.hour ORDER BY h.views DESC, h.video_id) AS place
-                FROM hourly_views h JOIN videos v ON v.id = h.video_id
-                JOIN channels c ON c.id = h.channel_id AND c.active = 1
-                WHERE h.hour >= ? AND h.hour < ? {where})
-            WHERE place = 1 ORDER BY hour DESC""", [start, end, *args])
+        end = hour_of(before + HOUR - 1) if before else hour_of(int(time.time())) + HOUR
+        if start is None:
+            # From a midnight, so a day is never split over two pages and its total is the whole day's.
+            start = int(datetime.fromtimestamp(end - days * DAY).replace(hour=0, minute=0, second=0).timestamp())
+        start = hour_of(start + HOUR - 1)
+        return self.once(("log", channel_id, start, end), lambda: self._log(channel_id, start, end))
+
+    def _log(self, channel_id, start, end):
+        of, args = self._of(channel_id)
+        # SQLite answers `video` from the same row as MAX(views).
+        found = {r["hour"]: r for r in self.store.rows(f"""
+            SELECT g.hour, g.views, g.videos, v.id, v.title, g.gained FROM (
+                SELECT hour, SUM(views) AS views, COUNT(*) AS videos, video, MAX(views) AS gained
+                FROM log WHERE hour >= ? AND hour < ? AND {of} GROUP BY hour) g JOIN videos v ON v.n = g.video""",
+            [start, end, *args])}
         only, one = ("AND id = ?", [channel_id]) if channel_id else ("", [])
-        estimated = {r["hour"] for r in self.store.rows(
+        estimated = {r["hour"] for r in self.store.each(
             f"""SELECT DISTINCT hour FROM estimated_hours WHERE hour >= ? AND hour < ?
                 AND channel_id IN (SELECT id FROM channels WHERE active = 1 {only})""", [start, end, *one])}
         first = self.store.rows(f"SELECT MIN(first_check) AS t FROM channels WHERE active = 1 {only}", one)[0]["t"]
-        found = {r["hour"]: r for r in rows}
         hours = []
         if first:
             for hour in range(end - HOUR, max(start, hour_of(first)) - 1, -HOUR):
@@ -479,31 +669,42 @@ class Views:
         return {"hours": hours, "older": start if first and hour_of(first) < start else None}
 
     def hour(self, channel_id, hour):
-        where, args = ("AND h.channel_id = ?", [channel_id]) if channel_id else ("", [])
-        return {"videos": self.store.rows(f"""
-            SELECT v.id, v.title, v.kind, c.title AS channel, h.views AS gained FROM hourly_views h
-            JOIN videos v ON v.id = h.video_id JOIN channels c ON c.id = h.channel_id AND c.active = 1
-            WHERE h.hour = ? {where} ORDER BY h.views DESC""", [hour, *args])}
+        of, args = self._of(channel_id)
+        return self.once(("hour", channel_id, hour), lambda: {"videos": self.store.rows(f"""
+            SELECT v.id, v.title, v.kind, c.title AS channel, l.views AS gained FROM log l
+            JOIN videos v ON v.n = l.video JOIN channels c ON c.id = v.channel_id
+            WHERE l.hour = ? AND {of} ORDER BY l.views DESC, v.id""", [hour, *args])})
 
-    def csv(self, channel_id):
-        where, args = ("WHERE h.channel_id = ?", [channel_id]) if channel_id else ("WHERE c.active = 1", [])
+    def csv(self, channel_id, start=0, end=1 << 40):
+        """The log as a spreadsheet, a piece at a time: a year of it doesn't fit in memory."""
         out = io.StringIO()
         sheet = csv.writer(out)
-        sheet.writerow(["hour", "channel", "video", "type", "link", "views", "estimated"])
+        sheet.writerow([f"hour ({time.tzname[0]})", "channel", "video", "type", "link", "views", "estimated"])
 
         def text(value):
             """A title that starts like a formula must not run as one when the file is opened in a spreadsheet."""
             return "'" + value if value and value[0] in "=+-@\t\r" else value
 
-        for r in self.store.rows(f"""
-                SELECT h.hour, c.title AS channel, v.title, v.kind, v.id, h.views, e.hour AS estimated
-                FROM hourly_views h JOIN videos v ON v.id = h.video_id JOIN channels c ON c.id = h.channel_id
-                LEFT JOIN estimated_hours e ON e.channel_id = h.channel_id AND e.hour = h.hour
-                {where} ORDER BY h.hour, c.title, h.views DESC""", args):
-            sheet.writerow([datetime.fromtimestamp(r["hour"]).strftime("%Y-%m-%d %H:%M"), text(r["channel"]),
-                            text(r["title"]), "Short" if r["kind"] == "short" else "Video",
-                            f"https://www.youtube.com/watch?v={r['id']}", r["views"], "yes" if r["estimated"] else ""])
-        return out.getvalue()
+        of, args = self._of(channel_id)
+        names = {r["n"]: (r["channel_id"], text(r["channel"]), text(r["title"]), "Short" if r["kind"] == "short" else "Video",
+                          f"https://www.youtube.com/watch?v={r['id']}")
+                 for r in self.store.each("""SELECT v.n, v.id, v.channel_id, v.kind, v.title, c.title AS channel
+                                             FROM videos v JOIN channels c ON c.id = v.channel_id""")}
+        estimated = {(r["channel_id"], r["hour"]) for r in self.store.each("SELECT * FROM estimated_hours")}
+        hour, when = None, ""
+        # A video saved since the names were read waits for the next download.
+        for i, r in enumerate(self.store.each(f"""SELECT * FROM log WHERE hour >= ? AND hour < ? AND video <= ? AND {of}
+                                                  ORDER BY hour, views DESC""", [start, end, max(names, default=0), *args])):
+            if r["hour"] != hour:
+                hour = r["hour"]
+                when = datetime.fromtimestamp(hour).strftime("%Y-%m-%d %H:%M")
+            owner, *shown = names[r["video"]]
+            sheet.writerow([when, *shown, r["views"], "yes" if (owner, hour) in estimated else ""])
+            if i % 2000 == 1999:
+                yield out.getvalue()
+                out.seek(0)
+                out.truncate()
+        yield out.getvalue()
 
 
 class App:
@@ -522,6 +723,7 @@ class App:
             self.store.add_channel(c["channel_id"], c["name"], c.get("avatar_url"), c.get("subscriber_count"))
         self.checker.tried.clear()
         self.checker.tried_full.clear()
+        self.checker.no_picture.clear()
         self.checker.wake.set()
 
     def add(self, text):
@@ -539,6 +741,15 @@ class App:
 
 def handler(app, hosts):
     class Handler(BaseHTTPRequestHandler):
+        # One connection for many requests, each answer sent in one piece.
+        protocol_version, timeout, wbufsize, disable_nagle_algorithm = "HTTP/1.1", 120, 1 << 16, True
+
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except ConnectionError:
+                self.close_connection = True  # the page was closed
+
         def reply(self, body, kind="application/json", status=200, extra=(), keep="no-store"):
             body = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
             self.send_response(status)
@@ -548,6 +759,8 @@ def handler(app, hosts):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", ONLY_HERE)
             self.send_header("Referrer-Policy", "no-referrer")
+            # Without this another site could load /picture/<channel> to find out whether that channel is on here.
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             for name, value in extra:
                 self.send_header(name, value)
             self.end_headers()
@@ -559,6 +772,7 @@ def handler(app, hosts):
             origin = self.headers.get("Origin")
             if host.rsplit(":", 1)[0] in hosts and origin in (None, f"http://{host}"):
                 return True
+            self.close_connection = True  # what it sent with the request was not read
             self.reply({"error": "Open the dashboard at the address it printed when it started."}, status=403)
 
         def do_GET(self):
@@ -578,26 +792,41 @@ def handler(app, hosts):
                     else:
                         self.reply({"error": "Not found"}, status=404)
                 elif url.path == "/api/live":
-                    dates = (int(asked["from"]), int(asked["to"])) if "from" in asked else ()
-                    self.reply(app.views.live(channel, min(max(int(asked.get("hours", 48)), 1), 168), *dates))
+                    dates = (int(asked["from"]), int(asked["to"])) if "from" in asked else (None, None)
+                    self.reply(app.views.live(channel, min(max(int(asked.get("hours", 48)), 1), 168), *dates,
+                                              limit=max(int(asked["videos"]), 1) if "videos" in asked else None))
                 elif url.path == "/api/log":
-                    self.reply(app.views.log(channel, int(asked["before"]) if asked.get("before") else None))
+                    self.reply(app.views.log(channel, *(int(asked[k]) if asked.get(k) else None for k in ("before", "from"))))
                 elif url.path == "/api/hour":
                     self.reply(app.views.hour(channel, int(asked["hour"])))
                 elif url.path == "/hourly-views.csv":
-                    self.reply("\ufeff" + app.views.csv(channel), "text/csv; charset=utf-8",
-                               extra=[("Content-Disposition", 'attachment; filename="hourly-views.csv"')])
+                    pieces = app.views.csv(channel, int(asked.get("from", 0)), int(asked.get("to", 1 << 40)))
+                    self.close_connection = True  # its end is the end of the file
+                    self.send_response(200)
+                    for name, value in (("Content-Type", "text/csv; charset=utf-8"), ("Connection", "close"),
+                                        ("Content-Disposition", 'attachment; filename="hourly-views.csv"'),
+                                        ("Cache-Control", "no-store"), ("Cross-Origin-Resource-Policy", "same-origin")):
+                        self.send_header(name, value)
+                    self.end_headers()
+                    self.wfile.write("\ufeff".encode())
+                    for piece in pieces:
+                        self.wfile.write(piece.encode())
                 else:
                     self.reply({"error": "Not found"}, status=404)
             except (KeyError, ValueError):
                 self.reply({"error": "That address isn't right."}, status=400)
+            except ConnectionError:
+                self.close_connection = True  # the page was closed or went on to something else
 
         def do_POST(self):
             if not self.allowed():
                 return
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                sent = json.loads(self.rfile.read(min(size, 10000)) or b"{}")
+                if not 0 <= size <= 10000:
+                    self.close_connection = True
+                    raise ValueError("size")
+                sent = json.loads(self.rfile.read(size) or b"{}")
                 if self.path == "/api/key":
                     app.save_key(re.sub(r"\s", "", sent["key"]))
                     self.reply({"ok": True})
@@ -629,10 +858,27 @@ NAME = "algrow-realtime-dashboard"
 def running(address):
     """Whether a dashboard already answers there."""
     try:
-        with urllib.request.urlopen(address + "/api/live", timeout=5) as reply:
+        with urllib.request.urlopen(address.replace("//localhost:", "//127.0.0.1:") + "/api/live?hours=1&videos=1", timeout=5) as reply:
             return "has_key" in json.load(reply)
     except (OSError, ValueError):
         return False
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows this lets a second copy open the same port without an error.
+    allow_reuse_address = os.name != "nt"
+    request_queue_size = 128
+
+    def server_bind(self):
+        """Without the look-up of this computer's name that Python does here: it takes a Mac 35 seconds, for nothing."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class LocalServer6(LocalServer):
+    """`localhost` is tried as ::1 first, and on Windows a refusal there costs a second or two."""
+    address_family = socket.AF_INET6
 
 
 def startup_file():
@@ -644,8 +890,25 @@ def startup_file():
     return Path.home() / f".config/systemd/user/{NAME}.service"
 
 
+def installed_port():
+    """The port in the startup file: the first version didn't save it anywhere else."""
+    try:
+        found = re.search(r"--port\D{1,40}(\d+)", startup_file().read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return None
+    return int(found[1]) if found else None
+
+
 def stop(store, address):
-    """Stop the background copy, if there is one."""
+    """Stop the background copy, if there is one, also when it was on another port than `address`."""
+    ports = {store.setting("port"), installed_port()} - {None}
+    for old in {f"http://{store.setting('host') or '127.0.0.1'}:{port}" for port in ports} - {address}:
+        if running(old):
+            stop_at(store, old)
+    stop_at(store, address)
+
+
+def stop_at(store, address):
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/online.algrow.realtime-dashboard"], capture_output=True)
     elif os.name != "nt":
@@ -667,18 +930,23 @@ def install(options, store, address):
     program = [sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(options.port),
                "--host", options.host, "--data", str(Path(options.data).resolve())]
     log = Path(options.data).resolve().parent / "dashboard.log"
+    program += ["--log", str(log)]
+    here = Path(__file__).resolve()
+    if sys.platform == "darwin" and any((Path.home() / part) in here.parents for part in ("Desktop", "Documents", "Downloads")):
+        sys.exit("macOS stops background programs from reading Desktop, Documents and Downloads. Move this folder to your "
+                 "home folder, then run --install again there.")
     file = startup_file()
     stop(store, address)
     file.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
         with open(file, "wb") as f:
             plistlib.dump({"Label": "online.algrow.realtime-dashboard", "ProgramArguments": program, "RunAtLoad": True,
-                           "KeepAlive": True, "StandardOutPath": str(log), "StandardErrorPath": str(log)}, f)
+                           "KeepAlive": True, "StandardErrorPath": str(log)}, f)
         start = ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(file)]
     elif os.name == "nt":
         quiet = Path(sys.executable).with_name("pythonw.exe")  # python.exe without a window
         program[0] = str(quiet if quiet.exists() else sys.executable)
-        file.write_text('@start "" ' + " ".join(f'"{part}"' for part in program) + "\n", encoding="mbcs")
+        file.write_text('@start "" ' + " ".join(f'"{part}"' for part in program) + "\n", encoding="oem")
         start = None
         subprocess.Popen(program, close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
@@ -709,14 +977,22 @@ def main():
                                   epilog="With ALGROW_API_KEY set, that key is saved first, so nobody has to paste it into the page.")
     ask.add_argument("--install", action="store_true", help="run it in the background, now and at every sign-in")
     ask.add_argument("--uninstall", action="store_true", help="stop running in the background; the log is kept")
-    ask.add_argument("--port", type=int, default=4747)
-    ask.add_argument("--host", default="127.0.0.1",
-                     help="address to open it on; anyone who can reach another address can see the dashboard")
+    ask.add_argument("--port", type=int, help="4747, or the one it was installed with")
+    ask.add_argument("--host", help="address to open it on; anyone who can reach another address than this computer's own can see the dashboard")
     ask.add_argument("--data", default=str(Path(__file__).parent / "data" / "dashboard.db"), help="database file")
     ask.add_argument("--no-browser", action="store_true", help="don't open the page")
+    ask.add_argument("--log", help="write what it says to this file")
     options = ask.parse_args()
-    address = f"http://{'localhost' if options.host == '127.0.0.1' else options.host}:{options.port}"
+    if options.log:
+        Path(options.log).parent.mkdir(parents=True, exist_ok=True)
+        old = os.path.getsize(options.log) if os.path.exists(options.log) else 0
+        sys.stdout = sys.stderr = open(options.log, "a" if old < 2_000_000 else "w", encoding="utf-8", buffering=1)
+    elif hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a title can hold letters this window can't show
     app = App(options.data)
+    options.port = options.port or int(app.store.setting("port") or installed_port() or 4747)
+    options.host = options.host or app.store.setting("host") or "127.0.0.1"
+    address = f"http://{'localhost' if options.host == '127.0.0.1' else options.host}:{options.port}"
     if options.uninstall:
         stop(app.store, address)
         if sys.platform not in ("darwin", "win32"):
@@ -731,18 +1007,28 @@ def main():
         except ApiError as e:
             sys.exit(f"ALGROW_API_KEY: {e}")
     if options.install:
-        return install(options, app.store, address)
+        install(options, app.store, address)
+        app.store.save_setting("port", str(options.port))
+        app.store.save_setting("host", options.host)
+        return
     if running(address):
         print(f"It is already running: {address}")
         if not options.no_browser:
             webbrowser.open(address)
         return
     try:
-        server = ThreadingHTTPServer((options.host, options.port), handler(app, {options.host, "localhost", "127.0.0.1"}))
+        serve = handler(app, {options.host, "localhost", "127.0.0.1"})
+        server = LocalServer((options.host, options.port), serve)
+        if options.host == "127.0.0.1":
+            try:
+                threading.Thread(target=LocalServer6(("::1", options.port), serve).serve_forever, daemon=True).start()
+            except OSError:
+                pass  # no IPv6 here
     except OSError:
         sys.exit(f"Another program is using port {options.port}. Try: python3 dashboard.py --port {options.port + 1}")
     app.store.save_setting("pid", str(os.getpid()))
     app.checker.start()
+    threading.Thread(target=app.checker.keep, args=(app.views.get_ready,), daemon=True).start()
     print(f"Your dashboard: {address}\nKeep this window open: it logs views while it runs. Ctrl+C stops it.", flush=True)
     if not options.no_browser:
         webbrowser.open(address)

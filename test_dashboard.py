@@ -188,6 +188,11 @@ class WholeProgram(unittest.TestCase):
         channel = self.app.store.rows("SELECT * FROM channels")[0]
         self.assertEqual(channel["title"], "=Mine")
         self.app.checker.check(channel)
+        self.assertEqual(sorted(StandIn.seen[-2:]), ["/api/channels/UCa/shorts?limit=30", "/api/channels/UCa/videos?limit=30"])
+        channel = self.app.store.rows("SELECT * FROM channels")[0]
+        self.assertTrue(self.app.checker.full_due(channel))
+        self.app.checker.check_everything(channel)
+        self.assertFalse(self.app.checker.full_due(self.app.store.rows("SELECT * FROM channels")[0]))
         StandIn.views += 60
         self.app.store.run("UPDATE channels SET last_check = last_check - 600")
         self.app.store.run("UPDATE videos SET checked = checked - 600")
@@ -209,12 +214,36 @@ class WholeProgram(unittest.TestCase):
         self.app.store.save_setting("key", "revoked")
         self.app.store.add_channel("UCa", "Mine")
         StandIn.seen.clear()
-        threading.Thread(target=self.app.checker.loop, daemon=True).start()
+        threading.Thread(target=self.app.checker.newest, daemon=True).start()
         time.sleep(1)
         self.app.checker.wake.set()
         time.sleep(1)
-        self.assertEqual(len(StandIn.seen), 1)
+        self.assertEqual(len(StandIn.seen), 2)  # one check: its videos and its Shorts
         self.assertEqual(self.app.store.rows("SELECT error FROM channels")[0]["error"], "Invalid or inactive API key")
+
+    def test_a_channel_without_shorts_is_not_asked_for_them(self):
+        self.app.store.save_setting("key", "good")
+        self.app.store.add_channel("UCa", "Mine")
+        self.app.store.record("UCa", [video(5)], int(time.time()), True)
+        StandIn.seen.clear()
+        self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
+        self.assertEqual(StandIn.seen, ["/api/channels/UCa/videos?limit=30"])
+
+    def test_a_huge_channel_stays_live_and_tries_a_shorter_list(self):
+        self.app.store.save_setting("key", "good")
+        self.app.store.add_channel("UCa", "Mine")
+        self.app.checker.check(self.app.store.rows("SELECT * FROM channels")[0])
+        channel = self.app.store.rows("SELECT * FROM channels")[0]
+        asked = []
+
+        def slow(channel_id, limit):
+            asked.append(limit)
+            raise dashboard.ApiError(504, "too slow")
+        with unittest.mock.patch.object(self.app.api, "videos", slow):
+            for _ in range(4):
+                self.app.checker.check_everything(channel)
+        self.assertEqual(asked, [5000, 1000, 200, 200])
+        self.assertIsNone(self.app.store.rows("SELECT error FROM channels")[0]["error"])
 
     def test_other_sites_cannot_use_it(self):
         self.assertEqual(self.ask("/api/live", Host="evil.example")[0], 403)
@@ -225,7 +254,7 @@ class WholeProgram(unittest.TestCase):
     def test_unknown_channel_says_so(self):
         self.app.store.save_setting("key", "good")
         status, body = self.ask("/api/channels", {"channel": "@nobody"})
-        self.assertEqual((status, json.loads(body)["error"]), (400, "Channel not found"))
+        self.assertEqual((status, json.loads(body)["error"]), (400, "Couldn't find that channel. Try its @handle or a link to it."))
 
 
 if __name__ == "__main__":

@@ -85,7 +85,7 @@ async function send(form, path, name) {
     await ask(path, { [name]: input.value });
     input.value = "";
     state.rekey = false;
-    await refresh();
+    await tick();
     return true;
   } catch (e) {
     wrong.textContent = e.message;
@@ -279,7 +279,8 @@ async function refresh() {
 async function tick() {
   clearTimeout(tick.timer);
   try { await refresh(); } catch (e) { toast(e.message); }
-  tick.timer = setTimeout(tick, state.live?.checking ? 3000 : 15000);
+  const loading = state.live?.checking || state.live?.channels.some((c) => !c.first_check);
+  tick.timer = setTimeout(tick, loading ? 3000 : 15000);
 }
 
 function choose(channel) {

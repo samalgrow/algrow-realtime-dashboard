@@ -41,10 +41,11 @@ Read the README first. I will paste my API key into the page myself, so don't as
 - **It shows public numbers.** Watch time, click rate and revenue are only in YouTube Studio.
 - **Videos and Shorts are counted.** Past live streams are not.
 - **Channels with more than 1,000 videos:** the newest 30 videos and 30 Shorts are read every 10 minutes and all the others every 6 hours. On smaller channels all the others are read every hour.
+- **Channels with many thousands of videos:** the full list can be too long to read in one go. Then the newest 1,000 videos and 1,000 Shorts are logged.
 
 ## What it uses from your plan
 
-About 310 live lookups a day for each channel. Starter has 25,000 a day, so that is room for about 80 channels. See your limits at https://algrow.online/mcp-api/limits.
+About 200 live lookups a day for each channel, or about 310 if it posts both videos and Shorts. Starter has 25,000 a day, so that is room for at least 80 channels. See your limits at https://algrow.online/mcp-api/limits.
 
 ## Your data
 

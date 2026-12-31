@@ -17,19 +17,18 @@
     <button data-tab="log">Hourly log</button>
   </div>
   <span class="quiet cut" id="checked"></span>
-  <button class="pill" id="rekey" hidden>Change key</button>
+  <button class="pill" id="fix" hidden></button>
   <button class="round" id="bell"></button>
-  <button class="pill" id="add">Add channel</button>
+  <button class="pill" id="edit">Edit channels</button>
 </header>
 <main id="page"></main>
 <div id="tip" hidden></div>
 <div id="toast" role="status" hidden></div>
-<dialog id="adder">
-  <form method="dialog">
-    <label for="handle">Add a channel</label>
-    <div class="field"><input id="handle" placeholder="@handle or link" autocomplete="off" spellcheck="false"><button class="pill main">Add</button></div>
-    <p class="wrong" hidden></p>
-  </form>
+<dialog id="editor">
+  <div class="titles"><h2>Channels</h2><button class="pill" data-close>Done</button></div>
+  <form><div class="field"><input placeholder="@handle or link, one or more" aria-label="Add channels" autocomplete="off" spellcheck="false"><button class="pill main">Add</button></div>
+    <p class="wrong" hidden></p></form>
+  <div class="those scroll"></div>
 </dialog>
 <script src="/app.js"></script>
 </body>

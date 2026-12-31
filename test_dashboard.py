@@ -184,7 +184,7 @@ class Counting(unittest.TestCase):
         midnight, day = T0 + 20 * HOUR + HOUR // 2, 24 * HOUR
         with unittest.mock.patch("time.time", return_value=T0 + 99 * HOUR):
             one, two, both = (self.views().live(None, 48, midnight + a * day, midnight + b * day) for a, b in ((0, 1), (1, 2), (0, 2)))
-            self.assertEqual((one["range"], two["range"], both["range"]), (2400, 2400, 4800))
+            self.assertEqual((one["views"], two["views"], both["views"]), (2400, 2400, 4800))
             self.assertEqual(sum(v["gained"] for v in both["videos"]), 4800)
             self.assertEqual(len(self.views().log(None, midnight + day, midnight)["hours"]), 24)
         with unittest.mock.patch("time.time", return_value=midnight + 60):  # just after midnight, only today
@@ -198,7 +198,7 @@ class Counting(unittest.TestCase):
             for a, b in ((0, 5), (3, 90), (13, 200), (24, 240), (1, 26)):
                 live = self.views().live(None, 48, T0 + a * HOUR, T0 + b * HOUR)
                 self.assertEqual([v["gained"] for v in live["videos"]], [7 * (b - a), 3 * (b - a)])
-                self.assertEqual(live["range"], 10 * (b - a))
+                self.assertEqual(live["views"], 10 * (b - a))
 
     def test_a_wrong_clock_or_a_slow_list_does_not_stop_a_channel(self):
         checker, now = dashboard.Checker(self.store, None), time.time()
@@ -308,6 +308,74 @@ class Counting(unittest.TestCase):
         with unittest.mock.patch.object(dashboard, "startup_file", lambda: Path(self.folder.name) / "none"):
             self.assertIsNone(dashboard.installed_port())
 
+    def test_more_or_less_than_before(self):
+        self.store.add_channel("UC2", "Two")
+        self.store.add_channel("UC3", "Late")
+        a = b = 0
+        for n in range(24 * 5 * 6 + 1):  # five days, every 10 minutes: One gets 100 an hour and 130 on the last day
+            a, b = a + (0 if n == 0 else 130 / 6 if n > 24 * 4 * 6 else 100 / 6), b + (0 if n == 0 else 2)
+            self.store.record("UC1", [video(int(a))], T0 + n * 600, n % 6 == 0)
+            self.store.record("UC2", [video(int(b), "v2")], T0 + n * 600, n % 6 == 0)
+            if n >= 24 * 4 * 6:
+                self.store.record("UC3", [video(n, "v3")], T0 + n * 600, True)
+        with unittest.mock.patch("time.time", return_value=T0 + 24 * 5 * HOUR + 60):
+            live = self.views().live(None, 24)
+            by = {c["title"]: c for c in live["channels"]}
+            self.assertEqual([c["title"] for c in live["channels"]], ["One", "Two", "Late"])  # most views first
+            self.assertAlmostEqual(by["One"]["views"], 3120, delta=1)
+            self.assertEqual((by["One"]["change"], by["Two"]["change"], by["Late"]["change"]), (30, 0, None))
+            self.assertEqual(live["change"], round(((3120 + 288) / (2400 + 288) - 1) * 100))
+            self.assertEqual(self.views().live("UC1", 24)["h1_change"], 30)
+            self.assertEqual(self.views().live("UC1", 168)["change"], None)  # the log doesn't go back that far
+            day = 24 * HOUR
+            picked = self.views().live("UC1", 24, T0 + 4 * day, T0 + 5 * day)
+            self.assertAlmostEqual(picked["views"], 3120, delta=1)
+            self.assertEqual(picked["change"], 30)
+            self.assertAlmostEqual(self.views().live("UC1", 24, T0 + 4 * day, T0 + 6 * day)["change"], 30, delta=1)
+
+    def test_the_hour_still_going_is_not_a_drop(self):
+        """A steady 600 an hour is the same as yesterday at any minute of the hour."""
+        for n in range(24 * 3 * 6 + 5):
+            self.check(T0 + n * 600, video(100 * n), full=n % 6 == 0)
+            if n > 24 * 2 * 6 + 12:
+                with unittest.mock.patch("time.time", return_value=T0 + n * 600 + 30):
+                    live = self.views().live(None, 24)
+                self.assertLessEqual(abs(live["h1_change"]), 1, n)
+                self.assertLessEqual(abs(live["change"]), 1, n)
+
+    def test_today_so_far_is_held_against_the_same_hours(self):
+        total = 0
+        for n in range(24 * 3 + 9):  # nights are quiet: 10 an hour until 6, then 100
+            total += 10 if n % 24 < 6 else 100
+            self.check(T0 + (n + 1) * HOUR, video(total))
+        today = T0 + 72 * HOUR
+        with unittest.mock.patch("time.time", return_value=T0 + 81 * HOUR + 5):
+            live = self.views().live(None, 24, today, today + 24 * HOUR)
+        self.assertEqual(live["change"], 0)
+
+    def test_a_big_channel_does_not_fill_the_list(self):
+        self.store.add_channel("UC2", "Two")
+        for n in range(24 * 6):
+            self.check(T0 + n * 600, *[video(n * (9000 - i), f"big{i}") for i in range(5)])
+            self.store.record("UC2", [video(n * 10, "little")], T0 + n * 600, True)
+        with unittest.mock.patch("time.time", return_value=T0 + 143 * 600 + 5):
+            self.assertEqual([v["id"] for v in self.views().live(None, 24)["videos"]][:3], ["big0", "little", "big1"])
+
+    def test_climbing_is_above_its_usual_not_big(self):
+        big = small = 0
+        for n in range(24 * 3 * 6):
+            big, small = big + 5000, small + (30 if n > 24 * 3 * 6 - 7 else 2)
+            found = [video(big, "big"), video(small, "small")]
+            if n > 24 * 3 * 6 - 12:
+                found.append(video(5 * n, "new", T0 + (24 * 3 * 6 - 12) * 600))
+            self.check(T0 + n * 600, *found)
+        end = T0 + (24 * 3 * 6 - 1) * 600
+        with unittest.mock.patch("time.time", return_value=end + 5):
+            live = self.views().live(None, 24)
+            self.assertEqual(([v["id"] for v in live["videos"]], live["climbing"]), (["new", "small", "big"], 2))
+            self.assertEqual([v["id"] for v in self.views().live(None, 24, order="top")["videos"]][0], "big")
+            self.assertEqual([v["id"] for v in self.views().live(None, 168, order="newest")["videos"]][0], "new")
+
     def test_picked_dates_show_only_those_hours(self):
         self.check(T0, video(5000), video(100, "v2"))
         for n in range(1, 60):
@@ -315,12 +383,12 @@ class Counting(unittest.TestCase):
         views = dashboard.Views(self.store, dashboard.Checker(self.store, None))
         with unittest.mock.patch("time.time", return_value=T0 + 59 * HOUR):
             live = views.live(None, 48, T0 + 10 * HOUR, T0 + 34 * HOUR)
-            self.assertEqual((live["range"], len(live["hours"])), (72, 24))
+            self.assertEqual((live["views"], len(live["hours"])), (72, 24))
             self.assertEqual([(v["id"], v["gained"]) for v in live["videos"]], [("v2", 48), ("v1", 24)])
             self.assertEqual(live["h24"], 72)
             # An end after now stops at this hour.
             self.assertEqual(views.live(None, 48, T0 + 50 * HOUR, T0 + 99 * HOUR)["hours"][-1]["hour"], T0 + 59 * HOUR)
-            self.assertEqual(views.live(None, 48)["range"], None)
+            self.assertEqual(views.live(None, 48)["views"], 144)
 
     def test_log_pages_start_at_midnight_and_miss_no_hour(self):
         self.check(T0, video(5000))

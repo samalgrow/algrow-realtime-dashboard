@@ -5,6 +5,7 @@ All your YouTube channels on one live screen, with a log of the views every vide
 YouTube Studio shows you one channel at a time. This shows all of them together:
 
 - **Live:** views in the last 60 minutes, 24 hours and 48 hours, for each channel and all of them added up
+- **Any dates:** pick a first and last day and the numbers, the graph and the top videos follow
 - **Climbing now:** the videos gaining the most right now, and how many times their usual hour they are running at
 - **Hourly log:** every hour since you started it, which videos got the views, and a download for Excel or Google Sheets
 - **Alerts:** a notification when a video takes off (3 times its usual hour)

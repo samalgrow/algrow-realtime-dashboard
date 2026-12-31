@@ -34,6 +34,7 @@ NEWEST = 30               # one page of YouTube's own list
 EVERY_VIDEO = 5000        # the most the API returns
 GAP = CHECK_EVERY * 2     # a longer silence means the dashboard was not running
 LOWER_COUNT_AFTER = 6 * HOUR
+LONGEST = 366 * 24 * HOUR  # the most one graph shows
 API = os.environ.get("ALGROW_API_URL", "https://api.algrow.online")
 WEB = Path(__file__).parent / "web"
 FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -55,7 +56,8 @@ CREATE INDEX IF NOT EXISTS videos_channel ON videos (channel_id);
 CREATE TABLE IF NOT EXISTS hourly_views (
     video_id TEXT NOT NULL, hour INTEGER NOT NULL, channel_id TEXT NOT NULL, views INTEGER NOT NULL,
     PRIMARY KEY (video_id, hour)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS hourly_channel ON hourly_views (hour, channel_id);
+DROP INDEX IF EXISTS hourly_channel;
+CREATE INDEX IF NOT EXISTS hourly_lookup ON hourly_views (hour, channel_id, video_id, views);
 -- Hours the dashboard was not running for: their views are spread evenly, not measured.
 CREATE TABLE IF NOT EXISTS estimated_hours (
     channel_id TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY (channel_id, hour)) WITHOUT ROWID;
@@ -269,7 +271,8 @@ class Views:
     def __init__(self, store, checker):
         self.store, self.checker = store, checker
 
-    def live(self, channel_id, hours):
+    def live(self, channel_id, hours, start=None, end=None):
+        """The last `hours` hours, or the hours from `start` up to `end` for dates the user picked."""
         now = int(time.time())
         this_hour, passed = hour_of(now), (now % HOUR) / HOUR
         channels = self.store.rows("""SELECT id, title, avatar, subscribers, first_check, last_check, error
@@ -299,16 +302,34 @@ class Views:
         estimated = {r["hour"] for r in self.store.rows(
             f"SELECT DISTINCT hour FROM estimated_hours WHERE channel_id IN ({marks})", ids)}
         since = min((c["first_check"] for c in picked if c["first_check"]), default=None)
+        first, stop = this_hour - (hours - 1) * HOUR, this_hour + HOUR
+        if start is not None:
+            stop = min(hour_of(end + HOUR - 1), stop)
+            first = max(hour_of(start), stop - LONGEST)
+            total = {r["hour"]: r["views"] for r in self.store.rows(
+                f"""SELECT hour, SUM(views) AS views FROM hourly_views
+                    WHERE hour >= ? AND hour < ? AND channel_id IN ({marks}) GROUP BY hour""", [first, stop, *ids])}
+        videos = self._videos(ids, marks, this_hour, passed) if start is None else self._top(ids, marks, first, stop)
         return {
             "has_key": bool(self.store.setting("key")), "now": now, "since": since, "channels": channels,
             "checking": self.checker.running, "next_check": self.checker.next_check,
             "last_check": max((c["last_check"] or 0 for c in picked), default=0) or None,
-            "h1": last(total, 1), "h24": last(total, 24), "h48": last(total, 48),
+            **{f"h{n}": sum(last(by_channel[c["id"]], n) for c in picked) for n in (1, 24, 48)},
+            "range": sum(total.values()) if start is not None else None,
             "hours": [{"hour": h, "views": total.get(h, 0), "estimated": h in estimated,
                        "before": since is None or h + HOUR <= since}
-                      for h in range(this_hour - (hours - 1) * HOUR, this_hour + 1, HOUR)],
-            "videos": self._videos(ids, marks, this_hour, passed),
+                      for h in range(first, stop, HOUR)],
+            "videos": videos,
         }
+
+    def _top(self, ids, marks, first, stop):
+        """Every video with views in the hours picked, the most first."""
+        return self.store.rows(f"""
+            SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.views, h.gained
+            FROM (SELECT video_id, SUM(views) AS gained FROM hourly_views
+                  WHERE hour >= ? AND hour < ? AND channel_id IN ({marks}) GROUP BY video_id) h
+            JOIN videos v ON v.id = h.video_id JOIN channels c ON c.id = v.channel_id
+            ORDER BY h.gained DESC, v.id""", [first, stop, *ids])
 
     def _videos(self, ids, marks, this_hour, passed):
         """Every video with views in the last 24 hours, the fastest in the last 60 minutes first."""
@@ -444,7 +465,8 @@ def handler(app, hosts):
                     name, kind = FILES[url.path]
                     self.reply((WEB / name).read_bytes(), kind)
                 elif url.path == "/api/live":
-                    self.reply(app.views.live(channel, min(max(int(asked.get("hours", 48)), 1), 168)))
+                    dates = (int(asked["from"]), int(asked["to"])) if "from" in asked else ()
+                    self.reply(app.views.live(channel, min(max(int(asked.get("hours", 48)), 1), 168), *dates))
                 elif url.path == "/api/log":
                     self.reply(app.views.log(channel, int(asked["before"]) if asked.get("before") else None))
                 elif url.path == "/api/hour":

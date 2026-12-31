@@ -50,6 +50,8 @@ TOO_SLOW = 45             # seconds after which a list that fails was too long, 
 LONGEST = 366 * 24 * HOUR  # the most one graph shows
 DAY = 24 * HOUR
 RISING, RISING_VIEWS = 3, 100  # a video is taking off at 3 times its usual hour, from 100 views an hour
+CLIMBING, CLIMBING_VIEWS = 1.5, 20  # and climbing from here
+ENOUGH_TO_COMPARE = 50         # fewer views before than this, and a percentage says nothing
 API = os.environ.get("ALGROW_API_URL", "https://api.algrow.online")
 WEB = Path(__file__).parent / "web"
 FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -204,6 +206,10 @@ class Store:
 
     def rows(self, sql, args=()):
         return [dict(r) for r in self.each(sql, args)]
+
+    def db_rows(self, sql, args=()):
+        """The same as plain tuples, for columns without a name."""
+        return [tuple(r) for r in self.each(sql, args)]
 
     def run(self, sql, args=()):
         with self.lock:
@@ -471,7 +477,7 @@ class Checker:
 
     def get_pictures(self):
         """Pictures come through Algrow and are kept here, so the page never loads one from YouTube: every channel's
-        own, once a day, and one for each video that has gained views (only those are shown)."""
+        own, once a day, and one for each video that is shown."""
         folder, have = self.store.pictures, {}
         for f in os.scandir(self.store.pictures):
             have[f.name[:-4]] = f.stat().st_mtime
@@ -487,7 +493,10 @@ class Checker:
                     print(f"Picture of {c['title']}: {e}", flush=True)
         if not channels:
             return 5
-        missing = [r["id"] for r in self.store.each("SELECT id FROM videos WHERE gained IS NOT NULL ORDER BY gained DESC")
+        # The ones with views, and the newest: a new dashboard starts with those.
+        missing = [r["id"] for r in self.store.each("""
+                       SELECT id FROM videos WHERE gained IS NOT NULL
+                       OR n IN (SELECT n FROM videos ORDER BY published DESC LIMIT 200) ORDER BY gained DESC, published DESC""")
                    if r["id"] not in have and self.since(self.no_picture.get(r["id"])) > DAY]
         for i in range(0, len(missing), 100):
             part = missing[i:i + 100]
@@ -562,13 +571,15 @@ class Views:
             before = v["h24"] - v["h1"]
             v["times"] = round(v["h1"] * usual_hours / before, 1) if usual_hours >= 6 and before > 0 else None
             v["h1"], v["h24"] = round(v["h1"]), round(v["h24"])
-            del v["n"], v["ends"], v["h48"]
-        videos = [v for v in videos if v["h24"] > 0]
+            v["h48"] = round(v["h48"])
+            del v["n"], v["ends"]
+        videos = [v for v in videos if v["h48"] > 0]
         videos.sort(key=lambda v: (-v["h1"], -v["h24"], v["id"]))
         return videos, {c: [round(x) for x in sums] for c, sums in channels.items()}
 
-    def live(self, channel_id, hours, start=None, end=None, limit=None):
-        """The last `hours` hours, or the hours from `start` up to `end` for dates the user picked."""
+    def live(self, channel_id, hours, start=None, end=None, limit=None, order=None):
+        """The last `hours` hours, or the hours from `start` up to `end` for dates the user picked. `order` of the
+        videos: climbing (far above their usual hour, or new), top (most views in that time) or newest."""
         now = self.asked = int(time.time())
         this_hour = hour_of(now)
         first, stop = this_hour - (hours - 1) * HOUR, this_hour + HOUR
@@ -576,18 +587,29 @@ class Views:
             # Whole hours, both ends rounded up: where the clock is half an hour off, two days still don't overlap.
             stop = min(hour_of(end + HOUR - 1), stop)
             first = max(min(hour_of(start + HOUR - 1), stop - HOUR), stop - LONGEST)
-        answer = self.once(("live", channel_id, first, stop, start is None),
-                           lambda: self._live(channel_id, first, stop, start is not None))
+        picked = start is not None
+        order = order if order in ("top", "newest") or not picked else "top"
+        answer = self.once(("live", channel_id, first, stop, picked, order),
+                           lambda: self._live(channel_id, first, stop, picked, order))
         return {**answer, "videos": answer["videos"][:limit], "now": now,
                 "checking": self.checker.running, "next_check": self.checker.next_check}
 
-    def _live(self, channel_id, first, stop, picked_dates):
+    def _live(self, channel_id, first, stop, picked_dates, order):
         videos, sums = self._latest_once()
         channels = self.store.rows("""SELECT id, title, subscribers, first_check, last_check, error
                                       FROM channels WHERE active = 1 ORDER BY title COLLATE NOCASE""")
+        n = (stop - first) // HOUR
+        views, compared = self._compared(first, stop, None if picked_dates else n)
+        _, compared_hour = self._compared(first, stop, 1)
         for c in channels:
             c["avatar"] = (self.store.pictures / f"{c['id']}.jpg").exists()
             c["h1"] = sums.get(c["id"], [0])[0]
+            if n in (24, 48) and not picked_dates:
+                c["views"] = sums.get(c["id"], [0, 0, 0])[1 if n == 24 else 2]
+            else:
+                c["views"] = views.get(c["id"], 0)
+            c["change"] = self._change([compared.get(c["id"])])
+        channels.sort(key=lambda c: -c["views"])
         picked = [c for c in channels if channel_id in (None, c["id"])]
         ids = [c["id"] for c in picked]
         marks = ",".join("?" * len(ids))
@@ -597,18 +619,89 @@ class Views:
         estimated = {r["hour"] for r in self.store.each(
             f"SELECT DISTINCT hour FROM estimated_hours WHERE channel_id IN ({marks}) AND hour >= ? AND hour < ?", [*ids, first, stop])}
         since = min((c["first_check"] for c in picked if c["first_check"]), default=None)
-        shown = self._top(channel_id, first, stop) if picked_dates else \
-            [v for v in videos if channel_id in (None, v["channel_id"])]
+        last_check = max((c["last_check"] or 0 for c in picked), default=0) or None
+        shown, climbing = self._videos(channel_id, first, stop, None if picked_dates else n, order, videos, last_check or 0)
         return {
             "version": self.store.version, "has_key": bool(self.store.setting("key")), "since": since, "channels": channels,
-            "last_check": max((c["last_check"] or 0 for c in picked), default=0) or None,
+            "last_check": last_check,
             **{f"h{n}": sum(sums.get(c, [0, 0, 0])[i] for c in ids) for i, n in enumerate((1, 24, 48))},
-            "range": sum(total.values()) if picked_dates else None,
+            "h1_change": self._change([compared_hour.get(c) for c in ids]),
+            "views": sum(total.values()) if picked_dates else sum(c["views"] for c in picked),
+            "change": self._change([compared.get(c) for c in ids]),
             "hours": [{"hour": h, "views": total.get(h, 0), "estimated": h in estimated,
                        "before": since is None or h + HOUR <= since} for h in range(first, stop, HOUR)],
-            "videos": shown, "videos_total": len(shown),
+            "order": order or "climbing", "videos": shown, "videos_total": len(shown), "climbing": climbing,
             "rising": [v for v in videos if (v["times"] or 0) >= RISING and v["h1"] >= RISING_VIEWS],
         }
+
+    def _compared(self, first, stop, n):
+        """Views of each channel in the time shown, and {channel: (views, views in as much time before it)}.
+
+        `n` = the last n hours, None = from `first` to `stop`. The comparison ends at the channel's last full read, when
+        every video was counted: later than that, the older ones would seem to have lost views. The last hour is held
+        against the same hour yesterday. A channel whose log doesn't go back that far isn't compared."""
+        now = int(time.time())
+        full, last = "COALESCE(c.last_full, c.last_check)", "c.last_check"
+        if n:
+            size, back = n * HOUR, DAY if n == 1 else n * HOUR
+            spans = (f"{last} - {size}", last), (f"{full} - {size}", full), (f"{full} - {size + back}", f"{full} - {back}")
+            begins, low, high = f"{full} - {size + back}", now - size - back - BIG_FULL_EVERY - 2 * HOUR, now + HOUR
+        else:
+            end = f"MIN({stop}, MAX({full}, {first}))"
+            back = (stop - first + DAY - 1) // DAY * DAY  # whole days, so today so far is held against the same hours
+            spans = (first, stop), (first, end), (first - back, f"{end} - {back}")
+            begins, low, high = str(first - back), first - back, stop
+        # The hour still going holds the views of its minutes so far, not of an hour.
+        parts = ", ".join(f"SUM(l.views * MAX(0.0, MIN(l.hour + 3600, {last}, {b}) - MAX(l.hour, {a})) / "
+                          f"MAX(1.0, MIN(3600.0, {last} - l.hour)))" for a, b in spans)
+        rows = self.store.db_rows(f"""
+            SELECT c.id, c.first_check <= {begins} AND {full} > {now - BIG_FULL_EVERY - HOUR} AS enough, {parts}
+            FROM log_channels l CROSS JOIN channels c ON c.id = l.channel_id
+            WHERE l.hour > {low - HOUR} AND l.hour < {high} AND c.active = 1 GROUP BY c.id""")
+        return {r[0]: round(r[2]) for r in rows}, {r[0]: (r[3], r[4]) for r in rows if r[1]}
+
+    @staticmethod
+    def _change(pairs):
+        """How much more or less than before, in percent, over the channels that can be compared."""
+        pairs = [p for p in pairs if p]
+        now, before = sum(p[0] for p in pairs), sum(p[1] for p in pairs)
+        return round((now / before - 1) * 100) if before >= ENOUGH_TO_COMPARE else None
+
+    def _videos(self, channel_id, first, stop, n, order, latest, last_check):
+        """The videos in the order asked for, and how many at the top are climbing."""
+        now = {v["id"]: v for v in latest}
+        gained = {v["id"]: v[f"h{n}"] for v in latest} if n in (24, 48) else None
+        if order == "newest":
+            shown = self.store.rows(f"""
+                SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.published, v.views
+                FROM videos v JOIN channels c ON c.id = v.channel_id AND c.active = 1
+                {"WHERE v.channel_id = ?" if channel_id else ""} ORDER BY v.published DESC, v.id""", [channel_id] if channel_id else [])
+        elif gained is None:
+            shown = self._top(channel_id, first, stop)
+        else:
+            shown = [v for v in latest if channel_id in (None, v["channel_id"])]
+        if gained is None:
+            gained = {v["id"]: v["gained"] for v in (self._top(channel_id, first, stop) if order == "newest" else shown)}
+        shown = [{**v, "h1": now.get(v["id"], {}).get("h1", 0), "times": now.get(v["id"], {}).get("times"),
+                  "gained": gained.get(v["id"], 0)} for v in shown]
+        if order == "newest":
+            return shown, 0
+        if order == "top":
+            shown = [v for v in shown if v["gained"] > 0]
+            shown.sort(key=lambda v: (-v["gained"], v["id"]))
+            return shown, 0
+
+        def new(v):
+            return v["h1"] > 0 and last_check - (v["published"] or 0) < DAY
+        up = [v for v in shown if new(v) or (v["times"] or 0) >= CLIMBING and v["h1"] >= CLIMBING_VIEWS]
+        up.sort(key=lambda v: (not new(v), -(v["times"] or 0), -v["h1"], v["id"]))
+        there = {v["id"] for v in up}
+        rest = sorted((v for v in shown if v["id"] not in there and v["h1"] > 0), key=lambda v: (-v["h1"], -v["gained"], v["id"]))
+        # The best of every channel first, or one big channel fills the whole list.
+        best, others = {}, []
+        for v in rest:
+            others.append(v) if v["channel_id"] in best else best.setdefault(v["channel_id"], v)
+        return up + list(best.values()) + others, len(up)
 
     def _latest_once(self):
         # Called inside `once`, which already holds the lock (that is also why this isn't `once`).
@@ -631,7 +724,7 @@ class Views:
         if day >= last_day:
             day = last_day = stop
         return self.store.rows(f"""
-            SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.views, g.gained FROM (
+            SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.published, v.views, g.gained FROM (
                 SELECT video, SUM(views) AS gained FROM (
                     SELECT video, views FROM log WHERE hour >= ? AND hour < ? AND {of}
                     UNION ALL SELECT video, views FROM log_days WHERE day >= ? AND day < ? AND {of}
@@ -794,7 +887,11 @@ def handler(app, hosts):
                 elif url.path == "/api/live":
                     dates = (int(asked["from"]), int(asked["to"])) if "from" in asked else (None, None)
                     self.reply(app.views.live(channel, min(max(int(asked.get("hours", 48)), 1), 168), *dates,
-                                              limit=max(int(asked["videos"]), 1) if "videos" in asked else None))
+                                              limit=max(int(asked["videos"]), 1) if "videos" in asked else None,
+                                              order=asked.get("order")))
+                elif url.path == "/api/channels":
+                    rows = app.store.rows("SELECT id, title, active FROM channels ORDER BY title COLLATE NOCASE")
+                    self.reply({"channels": [{**c, "avatar": (app.store.pictures / f"{c['id']}.jpg").exists()} for c in rows]})
                 elif url.path == "/api/log":
                     self.reply(app.views.log(channel, *(int(asked[k]) if asked.get(k) else None for k in ("before", "from"))))
                 elif url.path == "/api/hour":

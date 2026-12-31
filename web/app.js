@@ -4,7 +4,7 @@ const memory = {
   get(name, or) { try { return localStorage.getItem(name) ?? or; } catch { return or; } },
   set(name, value) { try { localStorage.setItem(name, value); } catch { /* private window: forgotten on reload */ } },
 };
-const state = { tab: "live", channel: null, hours: Number(memory.get("hours", 48)), live: null, log: null, open: new Set(), inside: {}, shown: {},
+const state = { tab: memory.get("tab", "live"), order: memory.get("order", "climbing"), channel: null, hours: Number(memory.get("hours", 24)), live: null, log: null, open: new Set(), days: new Set(), inside: {}, shown: {},
   alerts: memory.get("alerts") === "on",
   told: JSON.parse(memory.get("told", "{}")), videos: 60, dates: null };  // [first day, last day] as 2026-12-31, while custom dates are picked
 
@@ -19,10 +19,15 @@ const dayName = (t) => {
 const midnight = (day, add = 0) => { const [y, m, d] = day.split("-").map(Number); return new Date(y, m - 1, d + add).getTime() / 1000; };
 const dayOf = (t) => { const d = new Date(t * 1000); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, "0")).join("-"); };
 const shortDay = (day) => new Date(midnight(day) * 1000).toLocaleDateString([], { day: "numeric", month: "short" });
+/* How long ago a video came out: 3 hours, 5 days, then its date. */
+const age = (t, now) => {
+  const h = Math.max(0, (now - t) / 3600), n = (x, unit) => `${x} ${unit}${x === 1 ? "" : "s"} ago`;
+  return h < 1 ? "just out" : h < 48 ? n(Math.floor(h), "hour") : h < 720 ? n(Math.floor(h / 24), "day")
+    : new Date(t * 1000).toLocaleDateString([], { day: h < 8000 ? "numeric" : undefined, month: "short", year: h < 8000 ? undefined : "numeric" });
+};
 const icon = (d) => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 const ICONS = {
   all: icon('<rect x="2" y="2" width="5" height="5" rx="1.5"/><rect x="9" y="2" width="5" height="5" rx="1.5"/><rect x="2" y="9" width="5" height="5" rx="1.5"/><rect x="9" y="9" width="5" height="5" rx="1.5"/>'),
-  close: icon('<path d="m4.5 4.5 7 7m0-7-7 7"/>'),
   bell: icon('<path d="M8 2a4 4 0 0 0-4 4c0 3.5-1.5 5-1.5 5h11S12 9.5 12 6a4 4 0 0 0-4-4ZM6.7 13.5a1.5 1.5 0 0 0 2.6 0"/>'),
   down: '<svg class="arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>',
 };
@@ -57,6 +62,7 @@ function pick(group, chosen) {
 }
 
 const thumb = (id) => `<span class="pic"><img src="/picture/${esc(id)}.jpg" alt="" loading="lazy"></span>`;
+const face = (c) => c.avatar ? `<img class="face" src="/picture/${esc(c.id)}.jpg" alt="">` : `<span class="face">${c.id ? esc([...c.title][0] || "") : ICONS.all}</span>`;
 const videoCell = (v, under) => `<span class="video">${thumb(v.id)}<span><span class="strong cut">${esc(v.title)}</span>${under ? `<span class="quiet cut">${esc(under)}</span>` : ""}</span></span>`;
 const link = (v) => `https://www.youtube.com/${v.kind === "short" ? "shorts/" : "watch?v="}${encodeURIComponent(v.id)}`;
 
@@ -104,16 +110,16 @@ function frame() {
     $("#bar").hidden = false;
     page.innerHTML = `<nav class="card channels scroll" aria-label="Channels"></nav><div class="content">
     <section class="card now"><div class="top">
-      <div class="number" id="picked" hidden><span class="quiet"></span><b></b></div>
-      <div class="number"><span class="quiet">Last 60 minutes</span><b id="h1"></b></div>
-      <div class="number"><span class="quiet" id="day"></span><b id="h24"></b></div>
-      <div class="number" id="two"><span class="quiet">48 hours</span><b id="h48"></b></div>
+      <div class="number" id="hour"><span class="quiet">Last 60 minutes</span><b></b><span class="change"></span></div>
+      <div class="number" id="period"><span class="quiet"></span><b></b><span class="change"></span></div>
       <div class="range"><div class="switch" id="range"><span class="slide"></span><button data-hours="24">24 hours</button><button data-hours="48">48 hours</button><button data-hours="168">7 days</button><button data-custom aria-expanded="false">Custom</button></div>
       <div class="dates" hidden><label>From<input type="date" id="from" required></label><label>To<input type="date" id="to" required></label></div></div>
     </div><div id="chart"></div></section>
-    <section class="card list videos scroll"></section></div>
+    <section class="card list videos scroll"><div class="row titles"><div class="switch" id="order"><span class="slide"></span><button data-order="climbing">Climbing</button><button data-order="top">Most views</button><button data-order="newest">Newest</button></div>
+      <span class="end wide">60 min</span><span class="end" id="column"></span><span class="end wide">All views</span></div></section></div>
     <section class="card log scroll" hidden></section>`;
     sizes.observe($("#range"));
+    sizes.observe($("#order"));
   }
   if ($(".log", page).hidden === (state.tab === "log")) {
     $(".content", page).hidden = state.tab === "log";
@@ -123,7 +129,9 @@ function frame() {
 }
 function slides() {
   pick($("#tabs"), $(`[data-tab=${state.tab}]`));
-  if ($("#range")) pick($("#range"), $(state.dates ? "[data-custom]" : `[data-hours="${state.hours}"]`));
+  if (!$("#range")) return;
+  pick($("#range"), $(state.dates ? "[data-custom]" : `[data-hours="${state.hours}"]`));
+  pick($("#order"), $(`[data-order="${order()}"]`));
 }
 
 /* Make `box` hold these rows: [{key, html, live: [text, ...]}]. Rows that are already there stay, pictures and all;
@@ -151,6 +159,7 @@ function rows(box, list, make = "a") {
       node.texts[n] = text;
       node.places[n].textContent = text;
       node.places[n].hidden = text === "";
+      node.times = "";
     });
     set?.(node);
     if (node === at) { at = at.nextSibling; continue; }
@@ -161,43 +170,69 @@ function rows(box, list, make = "a") {
   for (const node of old.values()) node.remove();
 }
 
+/* The time everything on the page is about, in words. */
+function period(live) {
+  if (state.dates) { const [a, b] = state.dates.map(shortDay); return a === b ? a : `${a} to ${b}`; }
+  if (live.since && live.now - live.since < state.hours * 3600) return `Since ${live.now - live.since < 72000 ? "" : `${new Date(live.since * 1000).toLocaleDateString([], { weekday: "short" })} `}${clock(live.since)}`;
+  return state.hours === 168 ? "7 days" : `${state.hours} hours`;
+}
+/* Past dates have no "now": their videos come by views. And before the first views there are only the newest. */
+const order = () => state.live && !state.live.last_views ? "newest" : state.dates && state.order === "climbing" ? "top" : state.order;
+
+/* +12%, or in words with what it is held against. Nothing is said when there is nothing to compare. */
+function change(node, percent, than) {
+  const up = percent >= 3, down = percent <= -3;
+  const text = percent == null ? "" : than
+    ? percent >= 900 ? `${Math.round(percent / 100 + 1)} times ${than}` : up || down ? `${Math.abs(percent)}% ${up ? "more" : "less"} than ${than}` : `Same as ${than}`
+    : percent >= 900 ? `${Math.round(percent / 100 + 1)}x` : up || down ? `${up ? "+" : "−"}${Math.abs(percent)}%` : "";
+  if (node.textContent !== text) node.textContent = text;
+  node.classList.toggle("up", up);
+  node.classList.toggle("down", percent <= -30);  // a fall to notice, not a slow day
+}
+
 function channels() {
-  const all = state.live.channels, box = $(".channels", page);
-  if (!box.firstChild) box.innerHTML = '<div class="head titles"><span>Channel</span><span>60 min</span></div>';
-  const list = all.map((c) => ({ ...c, under: c.first_check ? (c.subscribers == null ? "" : `${short(c.subscribers)} subscribers`) : "Reading videos…" }));
-  if (all.length > 1) list.unshift({ id: null, title: "All channels", under: `${all.length} channels`, h1: all.reduce((n, c) => n + c.h1, 0) });
-  rows(box, list.map((c) => ({
+  const live = state.live, all = live.channels, box = $(".channels", page), name = live.tab === "log" ? "Today" : period(live);
+  if (!box.firstChild) box.innerHTML = '<div class="head titles"><span>Channel</span><span></span></div><select class="picker" aria-label="Channel"></select>';
+  $(".head span:last-child", box).textContent = name;
+  const list = all.map((c) => ({ ...c, under: !c.first_check ? "Reading videos…" : c.subscribers == null ? "" : `${short(c.subscribers)} subscribers` }));
+  if (all.length > 1) list.unshift({ id: null, title: "All channels", under: `${all.length} channels`, first_check: all.some((c) => c.first_check),
+    views: all.reduce((n, c) => n + c.views, 0), change: state.channel ? null : live.change });
+  rows($(".all", box) || box.appendChild(Object.assign(document.createElement("div"), { className: "all" })), list.map((c) => ({
     key: c.id || "all",
-    html: `<button>${c.avatar ? `<img class="face" src="/picture/${esc(c.id)}.jpg" alt="">` : `<span class="face">${c.id ? esc([...c.title][0] || "") : ICONS.all}</span>`}
-    <span class="who"><span class="name cut">${esc(c.title)}</span><span class="${c.error ? "wrong" : "quiet"} cut" title="${esc(c.error || "")}" data-n></span></span>
-    <span class="gain" data-n></span></button>
-    ${c.id ? `<button class="round" data-remove aria-label="Remove ${esc(c.title)}">${ICONS.close}</button>` : ""}`,
-    live: [c.error || c.under || "", c.first_check || !c.id ? short(c.h1) : ""],
+    html: `<button>${face(c)}<span class="who"><span class="name cut">${esc(c.title)}</span><span class="quiet cut" data-n></span></span>
+      <span class="gain"><b data-n></b><span class="change"></span></span></button>`,
+    live: [c.error && !stopped() ? c.error : c.under, c.first_check ? short(c.views) : ""],
     set: (node) => {
       const picked = state.channel === c.id;
       node.className = `channel${c.id ? " can" : ""}${picked ? " on" : ""}`;
       node.dataset.id = c.id || "";
       node.firstChild.setAttribute("aria-pressed", picked);
+      node.places[0].className = c.error && !stopped() ? "wrong cut" : "quiet cut";
+      node.places[0].title = c.error || "";
+      change($(".change", node), c.change);
     },
   })), "div");
+  if (innerWidth > 900) return;
+  const picker = $(".picker", box), options = list.map((c) => `<option value="${esc(c.id || "")}">${esc(c.title)}${c.first_check ? `, ${short(c.views)}${c.id ? "" : ` · ${name}`}` : ""}</option>`).join("");
+  if (picker.was !== options) { picker.was = options; picker.innerHTML = options; }
+  picker.value = state.channel || "";
 }
 
-/* Until a full day is logged, say since when the number counts. */
-const sinceDay = (live) => live.since && live.now - live.since < 86400 ? `Since ${clock(live.since)}` : "24 hours";
-
-/* Dates more than a week apart get one bar a day. */
+/* More than 3 days get one bar a day. */
 function byDay(hours) {
   const days = new Map();
   for (const h of hours) {
-    const day = dayOf(h.hour), d = days.get(day) || { day, hour: h.hour, views: 0, estimated: false, before: true };
-    d.views += h.views; d.estimated ||= h.estimated; d.before &&= h.before;
+    const day = dayOf(h.hour), d = days.get(day) || { day, hour: h.hour, views: 0, n: 0, estimated: false, before: true };
+    d.n += 1; d.views += h.views; d.estimated ||= h.estimated; d.before &&= h.before;
     days.set(day, d);
   }
   return [...days.values()];
 }
 
 function chart(given) {
-  const live = { hours: given.hours.length > 170 ? byDay(given.hours) : given.hours };
+  // Hours before the log began say nothing: a new dashboard's graph starts where its log does.
+  const began = given.hours.findIndex((h) => !h.before), logged = given.hours.slice(began < 0 ? -12 : Math.min(began, Math.max(given.hours.length - 12, 0)));
+  const live = { hours: given.hours.length > 72 ? byDay(given.hours).filter((d, i, all) => i || all.length < 5 || !d.before && (d.n > 22 || state.dates)) : logged };
   const lastHour = given.hours.at(-1).hour, toNow = lastHour + 3600 > given.now;
   const box = $("#chart"), most = live.hours.reduce((n, h) => Math.max(n, h.views), 1);
   let bars = $(".bars", box);
@@ -208,7 +243,7 @@ function chart(given) {
   }
   live.hours.forEach((h, i) => {
     const b = bars.children[i], now = toNow && i === live.hours.length - 1;
-    b.className = h.before ? "none" : h.estimated ? "guess" : now ? "part" : "";
+    b.className = h.before ? "none" : h.estimated ? "guess" : now || h.day && h.n < 23 ? "part" : "";
     const high = `${Math.max(h.views, 0) / most * 100}%`;
     if (b.high !== high) { b.high = high; b.firstChild.style.height = high; }
     b.disabled = h.before;
@@ -218,31 +253,44 @@ function chart(given) {
     b.dataset.tip = JSON.stringify([h.before ? "Not logged yet" : `${full(h.views)} views`, when, h.estimated ? "Estimated: the dashboard was off" : ""]);
     b.setAttribute("aria-label", `${when}: ${h.before ? "not logged yet" : `${full(h.views)} views`}`);
   });
+  const few = live.hours[0].day && live.hours.length <= 14, axis = $(".axis", box);  // a name under every bar
+  axis.classList.toggle("each", !!few);
+  if (few) {
+    axis.innerHTML = live.hours.map((h, i) => `<span>${toNow && i === live.hours.length - 1 ? "Today" : `${new Date(h.hour * 1000).toLocaleDateString([], { weekday: "short" })} ${new Date(h.hour * 1000).getDate()}`}</span>`).join("");
+    return;
+  }
   const at = [...new Set([0, .25, .5, .75].map((p) => live.hours[Math.floor(p * live.hours.length)].hour))];
-  $(".axis", box).innerHTML = at.map((t) => `<span>${live.hours[0].day ? shortDay(dayOf(t)) : live.hours.length > 24 ? `${new Date(t * 1000).toLocaleDateString([], { weekday: "short" })} ${new Date(t * 1000).toLocaleTimeString([], { hour: "numeric" })}` : clock(t)}</span>`).join("") + `<span>${toNow ? "Now" : live.hours[0].day ? shortDay(dayOf(lastHour)) : clock(lastHour + 3600)}</span>`;
+  axis.innerHTML = at.map((t) => `<span>${live.hours[0].day ? shortDay(dayOf(t)) : live.hours.length > 24 ? `${new Date(t * 1000).toLocaleDateString([], { weekday: "short" })} ${new Date(t * 1000).toLocaleTimeString([], { hour: "numeric" })}` : clock(t)}</span>`).join("") + `<span>${toNow ? stopped() ? clock(state.live.last_check) : "Now" : live.hours[0].day ? shortDay(dayOf(lastHour)) : clock(lastHour + 3600)}</span>`;
 }
 
 function videos(live) {
-  const box = $(".videos", page), kind = state.dates ? "dates" : "now";
-  if (box.kind !== kind) {
-    box.kind = kind;
-    box.classList.toggle("picked", !!state.dates);
-    box.innerHTML = `<div class="row titles"><h2>${state.dates ? "Top videos" : "Climbing now"}</h2>${state.dates ? '<span class="end">Views</span>'
-      : '<span class="end">60 min</span><span class="end wide" id="dayhead"></span>'}<span class="end wide">All views</span></div>`;
-  }
-  if (!state.dates) $("#dayhead").textContent = sinceDay(live);
-  const waiting = state.dates ? "No views logged on these dates." : !live.since ? "Reading your videos…"
-    : live.now - live.since < 1500 ? `Logging since ${clock(live.since)}. The first views show up after the next check${live.next_check ? `, around ${clock(live.next_check + 30)}` : ""}.`
-    : live.now - live.since < 86400 ? "No new views yet." : "No new views in the last 24 hours.";
-  const list = live.videos.map((v) => ({
+  const box = $(".videos", page), kind = order();
+  $("#column").textContent = period(live);
+  $("[data-order=climbing]").hidden = !!state.dates;
+  box.classList.toggle("past", !!state.dates);
+  box.dataset.list = kind;
+  const list = live.videos.map((v, i) => ({
     key: v.id,
-    html: `<a class="row" href="${link(v)}" target="_blank" rel="noopener">${videoCell(v, state.channel ? "" : v.channel)}
-      <span class="end strong">${state.dates ? "" : '<span class="times" data-n></span>'}<span data-n></span></span>
-      ${state.dates ? "" : '<span class="end wide" data-n></span>'}<span class="end quiet wide" data-n></span></a>`,
-    live: state.dates ? [short(v.gained), short(v.views)]
-      : [v.times >= 2 ? `${v.times >= 10 ? Math.round(v.times) : v.times}x` : "", short(v.h1), short(v.h24), short(v.views)],
+    html: `<a class="row" href="${link(v)}" target="_blank" rel="noopener">${videoCell(v, " ").replace('<span class="quiet cut">', '<span class="quiet cut" data-n>')}
+      <span class="end wide" data-n></span><span class="end strong" data-n></span><span class="end quiet wide" data-n></span></a>`,
+    live: [[state.channel ? "" : v.channel, v.published ? age(v.published, live.now) : ""].filter(Boolean).join(" · "),
+      live.last_views ? short(v.h1) : "", live.last_views ? short(v.gained) : "", short(v.views)],
+    set: (node) => {
+      const times = kind === "climbing" && v.times >= 1.5 ? `${v.times >= 10 ? Math.round(v.times) : v.times}x its usual` : kind === "climbing" && i < live.climbing ? "New" : "";
+      if ((node.times || "") === times) return;
+      node.times = times;
+      const place = $(".video > span:last-child", node);
+      $(".times", place)?.remove();
+      if (times) $(".quiet", place).insertAdjacentHTML("afterbegin", `<span class="times">${times}</span>`);
+    },
   }));
-  if (!list.length) list.push({ key: "empty", html: '<p class="empty" data-n></p>', live: [waiting] });
+  const say = (key, text) => ({ key, html: '<p class="group" data-n></p>', live: [text] });
+  if (!live.last_views) {
+    list.unshift(say("wait", !live.since ? "Reading your videos…" : `Counting since ${clock(live.since)}. The first views show up ${live.next_check ? `around ${clock(live.next_check + 30)}` : "after the next check"}.`));
+  } else if (kind === "climbing" && list.length) {
+    if (live.climbing < list.length) list.splice(live.climbing, 0, say("rest", stopped() ? "Most viewed in the 60 minutes before it stopped" : `${live.climbing ? "" : "Nothing is above its usual right now. "}${state.channel || live.channels.length < 2 ? "Most viewed in the last 60 minutes" : "Most viewed in the last 60 minutes, the best of each channel first"}`));
+  } else if (!list.length) list.push({ key: "empty", html: '<p class="empty" data-n></p>', live: [state.dates ? "No views logged on these dates." : "No new views yet."] });
+  // The age is a text of its own row part, so a new hour doesn't redraw the row.
   rows(box, list, "div");
 }
 
@@ -269,44 +317,61 @@ function bell() {
   b.setAttribute("aria-label", b.title);
 }
 
+/* A row for each day, opened into its hours, opened into their videos. */
 function log() {
   const box = $(".log", page), data = state.log;
   if (!data?.hours) return;
   if (!box.firstChild) box.innerHTML = '<div class="titles"><h2>Hourly log</h2><a class="pill" download>Download</a></div>';
   $(".titles a", box).href = `/hourly-views.csv?${query({ channel: state.channel })}`;
-  const most = data.hours.reduce((n, h) => Math.max(n, h.views), 1);
-  const totals = {}, list = [];
-  for (const h of data.hours) { h.day = dayOf(h.hour); totals[h.day] = (totals[h.day] || 0) + h.views; }
-  let day = null;
+  const days = new Map(), list = [];
   for (const h of data.hours) {
-    if (h.day !== day) {
-      day = h.day;
-      list.push({ key: `day ${day}`, html: '<div class="day"><span data-n></span><span data-n></span></div>', live: [dayName(h.hour), `${full(totals[day])} views`] });
-    }
-    const open = state.open.has(h.hour), inside = open && state.inside[h.hour];
+    const day = dayOf(h.hour);
+    if (!days.has(day)) days.set(day, []);
+    days.get(day).push(h);
+  }
+  const sums = new Map([...days].map(([day, hours]) => [day, hours.reduce((n, h) => n + h.views, 0)]));
+  const mostDay = Math.max(1, ...sums.values()), most = data.hours.reduce((n, h) => Math.max(n, h.views), 1);
+  if (!state.days.size && days.size && days.size < 3) state.days.add([...days.keys()][0]);  // with more days, first the days
+  const track = (node, part) => { const wide = `${Math.max(part, 0) * 100}%`; if (node.wide !== wide) { node.wide = wide; $("i", node).style.width = wide; } };
+  for (const [day, hours] of days) {
+    const shown = state.days.has(day);
     list.push({
-      key: `hour ${h.hour}`,
-      html: `<button class="row" data-hour="${h.hour}"><span>${clock(h.hour)}</span><span class="strong end" data-n></span><span class="track"><i></i></span>
-        ${h.id ? videoCell({ id: h.id, title: h.title }, " ").replace('<span class="quiet cut">', '<span class="quiet cut" data-n>') : '<span class="quiet">No new views</span>'}${h.videos ? ICONS.down : ""}</button>`,
-      live: [`${h.estimated ? "~" : ""}${full(h.views)}`, ...(h.id ? [`${full(h.gained)} views${h.videos > 1 ? `, ${full(h.videos - 1)} more ${h.videos === 2 ? "video" : "videos"}` : ""}`] : [])],
-      set: (node) => {
-        const b = node.firstChild, wide = `${Math.max(h.views, 0) / most * 100}%`;
-        b.setAttribute("aria-expanded", open);
-        b.disabled = !h.videos;
-        b.classList.toggle("guess", h.estimated);
-        b.title = h.estimated ? "Estimated: the dashboard was off" : "";
-        if (node.wide !== wide) { node.wide = wide; $("i", b).style.width = wide; }
-      },
+      key: `day ${day}`,
+      html: `<button class="row day" data-day="${day}"><span data-n></span><span class="end" data-n></span><span class="track"><i></i></span><span></span>${ICONS.down}</button>`,
+      live: [dayName(hours[0].hour), full(sums.get(day))],
+      set: (node) => { node.firstChild.setAttribute("aria-expanded", shown); track(node, sums.get(day) / mostDay); },
     });
-    if (inside) list.push({
-      key: `inside ${h.hour}`,
-      html: `<div class="inside" data-inside="${h.hour}"></div>`,
-      set: (node) => rows(node.firstChild, inside.slice(0, state.shown[h.hour] || 40).map((v) => ({
-        key: v.id,
-        html: `<a class="row" href="${link(v)}" target="_blank" rel="noopener">${videoCell(v, state.channel ? "" : v.channel)}<span class="end strong" data-n></span></a>`,
-        live: [full(v.gained)],
-      })), "div"),
-    });
+    if (!shown) continue;
+    let above = null;  // the hour above has the same top video: don't say it twice
+    for (const h of hours) {
+      const open = state.open.has(h.hour), inside = open && state.inside[h.hour], same = h.id && h.id === above;
+      above = h.id;
+      const under = h.id ? `${full(h.gained)} views${h.videos > 1 ? `, ${full(h.videos - 1)} more ${h.videos === 2 ? "video" : "videos"}` : ""}` : "";
+      list.push({
+        key: `hour ${h.hour}`,
+        html: `<button class="row hour" data-hour="${h.hour}"><span>${clock(h.hour)}${h.hour + 3600 > state.live.now ? " so far" : ""}</span><span class="strong end" data-n></span><span class="track"><i></i></span>
+          ${!h.id ? '<span class="quiet">No new views</span>' : same ? '<span class="quiet cut same" data-n></span>'
+            : videoCell({ id: h.id, title: h.title }, " ").replace('<span class="quiet cut">', '<span class="quiet cut" data-n>')}${h.videos ? ICONS.down : ""}</button>`,
+        live: [`${h.estimated ? "~" : ""}${full(h.views)}`, ...(h.id ? [same ? `Same video, ${full(h.gained)} views` : under] : [])],
+        set: (node) => {
+          const b = node.firstChild;
+          b.setAttribute("aria-expanded", open);
+          b.disabled = !h.videos;
+          b.classList.toggle("guess", h.estimated);
+          b.title = h.estimated ? "Estimated: the dashboard was off" : "";
+          track(node, h.views / most);
+        },
+      });
+      if (inside) list.push({
+        key: `inside ${h.hour}`,
+        html: `<div class="inside" data-inside="${h.hour}"></div>`,
+        set: (node) => rows(node.firstChild, inside.slice(0, state.shown[h.hour] || 40).map((v) => ({
+          key: v.id,
+          html: `<a class="row" href="${link(v)}" target="_blank" rel="noopener">${videoCell(v, state.channel ? "" : v.channel)}<span class="end strong" data-n></span></a>`,
+          live: [full(v.gained)],
+        })), "div"),
+      });
+    }
   }
   if (!data.hours.length) list.push({ key: "empty", html: '<p class="empty">The first hour shows up when your videos have been read.</p>' });
   if (data.older) list.push({ key: "more", html: '<div class="more"><button class="pill" data-older>Show older</button></div>' });
@@ -330,42 +395,62 @@ async function readLog() {
   if (state.tab === "log" && page.dataset.view === "main") log();
 }
 
+/* Every channel failing the same way is the key, the plan, the limit or the connection. */
+function stopped() {
+  const all = state.live.channels, error = all[0]?.error;
+  if (!error || !all.every((c) => c.error === error)) return null;
+  if (/subscription|\bplan\b/i.test(error)) return { text: "Your Algrow plan has ended.", link: "https://algrow.online/settings/subscription", button: "Restart plan" };
+  if (/API key/i.test(error)) return { text: "Algrow doesn't know this key any more.", button: "Change key" };
+  if (/limit/i.test(error)) return { text: "Today's Algrow limit is used up. It goes on by itself." };
+  return { text: error };
+}
+
 function show() {
   const live = state.live;
   if (!live.has_key || state.rekey) return start("key");
-  if (!live.channels.length) return start("channel");
+  if (!live.channels.length) return editor.open ? undefined : start("channel");
+  live.last_views = live.channels.some((c) => c.views > 0 || c.h1 > 0) || live.views > 0;
   frame();
   channels();
-  // Every channel failing the same way is the key, the plan or the connection: say it once, in full, with the way out.
-  const error = live.channels.every((c) => c.error && c.error === live.channels[0].error) && live.channels[0].error;
-  $("#checked").textContent = error || (live.checking ? "Checking…" : live.last_check ? `Checked ${clock(live.last_check)}` : "");
-  $("#checked").classList.toggle("wrong", !!error);
-  $("#rekey").hidden = !error || !/key|plan|subscription/i.test(error);
+  const stop = stopped(), fix = $("#fix");
+  const when = live.last_check && `${dayOf(live.last_check) === dayOf(live.now) ? "" : `${new Date(live.last_check * 1000).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}, `}${clock(live.last_check)}`;
+  $("#checked").textContent = stop ? `${stop.text}${when ? ` Views stopped ${dayOf(live.last_check) === dayOf(live.now) ? "today at " : "on "}${when}.` : ""}` : live.checking ? "Checking…" : when ? `Checked ${when}` : "";
+  $("#checked").classList.toggle("wrong", !!stop);
+  page.classList.toggle("stopped", !!stop);
+  fix.hidden = !stop?.button;
+  fix.textContent = stop?.button || "";
+  fix.onclick = () => { if (stop.link) window.open(stop.link, "_blank", "noopener"); else { state.rekey = true; show(); } };
   alerts(live);
   if (state.tab !== "live") return log();
-  $("#day").textContent = sinceDay(live);
-  $("#picked").hidden = !state.dates;
-  if (state.dates) {
-    const [from, to] = state.dates.map(shortDay);
-    $("#picked span").textContent = from === to ? from : `${from} to ${to}`;
-    $("#picked b").textContent = full(live.range);
-  }
-  $("#two").hidden = !!state.dates || !live.since || live.now - live.since < 172800;
-  for (const id of ["h1", "h24", "h48"]) $(`#${id}`).textContent = live.since ? full(live[id]) : "…";
+  if (live.tab !== "live") return;  // its numbers are on their way
+  const [hour, whole] = [$("#hour"), $("#period")], span = state.dates && Math.round((midnight(state.dates[1], 1) - midnight(state.dates[0])) / 86400);
+  $("b", hour).textContent = live.last_views ? full(live.h1) : "–";
+  change($(".change", hour), live.h1_change, "this time yesterday");
+  const early = (node, percent) => { if (percent == null && live.last_views) node.textContent = "Nothing to compare yet"; };
+  $(".quiet", whole).textContent = period(live);
+  $("b", whole).textContent = live.last_views ? full(live.views) : "–";
+  change($(".change", whole), live.change, state.dates ? span === 1 ? "the day before" : `the ${span} days before` : state.hours === 24 ? "the day before" : state.hours === 48 ? "the 2 days before" : "the week before");
+  early($(".change", whole), live.change);
   chart(live);
   videos(live);
+  if (show.order !== order()) { show.order = order(); slides(); }
 }
 
 const sizes = new ResizeObserver(() => { if (!$("#bar").hidden) slides(); });  // the font arrives after the first paint
 let turn = 0;
 async function refresh() {
   const mine = ++turn;
-  const picked = state.dates && { from: midnight(state.dates[0]), to: midnight(state.dates[1], 1) };
-  const live = await ask(`/api/live?${query({ channel: state.channel, hours: state.hours, videos: state.videos, ...picked })}`);
+  const tab = state.tab, today = dayOf(Date.now() / 1000), span = tab === "log" ? [today, today] : state.dates;
+  const picked = span && { from: midnight(span[0]), to: midnight(span[1], 1) };
+  const live = await ask(`/api/live?${query({ channel: state.channel, hours: state.hours, videos: state.videos, order: order(), ...picked })}`);
   if (mine !== turn) return;  // a later click already asked for something else
   if (state.channel && !live.channels.some((c) => c.id === state.channel)) { state.channel = null; return refresh(); }
+  if (tab !== state.tab) return;
+  live.tab = tab;
+  const before = state.live?.tab === tab && order();
   state.live = live;
   show();
+  if (before && before !== order() && live.channels.length && live.has_key) return refresh();  // the first views are in, or gone: another order
   if (state.tab === "log" && live.channels.length && (state.log?.version !== live.version || !state.log.hours)) await readLog();
 }
 async function tick() {
@@ -379,10 +464,16 @@ async function tick() {
 function choose(channel) {
   state.channel = channel;
   state.log = null;
-  state.videos = 60;
   state.open.clear();
+  state.days.clear();
+  toTop();
   channels();  // the click shows at once, the numbers follow
   tick();
+}
+/* Another channel, time or order is another list: it begins at its beginning. */
+function toTop() {
+  state.videos = 60;
+  for (const box of page.querySelectorAll(".videos, .log")) box.scrollTop = 0;
 }
 async function openHour(hour) {
   delete state.shown[hour];
@@ -410,33 +501,31 @@ async function pickDates(changed) {
   if (!from.validity.valid || !to.validity.valid) return;
   if (from.value > to.value) (changed === from ? to : from).value = changed.value;
   state.dates = [from.value, to.value];
+  toTop();
   slides();
   await refresh();
 }
-page.addEventListener("change", (e) => { if (e.target.type === "date") pickDates(e.target).catch((err) => toast(err.message)); });
+page.addEventListener("change", (e) => { if (e.target.matches(".picker")) return choose(e.target.value || null); if (e.target.type === "date") pickDates(e.target).catch((err) => toast(err.message)); });
 document.addEventListener("pointerdown", (e) => { document.body.classList.remove("keys"); if (!e.target.closest(".range")) dates(false); });
 document.addEventListener("keydown", (e) => { if (e.key === "Tab") document.body.classList.add("keys"); if (e.key === "Escape") dates(false); });
 
-$("#tabs").onclick = (e) => { const tab = e.target.dataset.tab; if (tab) { state.tab = tab; show(); tick(); } };
+$("#tabs").onclick = (e) => { const tab = e.target.dataset.tab; if (tab) { state.tab = tab; memory.set("tab", tab); show(); tick(); } };
 page.onclick = async (e) => {
   const range = e.target.closest("[data-hours]"), bar = e.target.closest(".bars button"), row = e.target.closest(".log button[data-hour]");
-  const remove = e.target.closest("[data-remove]"), channel = e.target.closest(".channel");
+  const channel = e.target.closest(".channel"), sort = e.target.closest("[data-order]"), day = e.target.closest("[data-day].day");
   try {
-    if (remove) {
-      const id = channel.dataset.id, name = state.live.channels.find((c) => c.id === id).title;
-      await ask("/api/channels/remove", { id });
-      await refresh();
-      toast(`${name} removed. Its log is kept.`, "Undo", async () => { await ask("/api/channels/restore", { id }); tick(); });
-    } else if (channel) choose(channel.dataset.id || null);
+    if (channel) choose(channel.dataset.id || null);
+    else if (sort) { state.order = sort.dataset.order; memory.set("order", state.order); toTop(); slides(); await refresh(); }
+    else if (day) { const d = day.dataset.day; if (!state.days.delete(d)) state.days.add(d); else if (!state.days.size) state.days.add("none"); log(); }
     else if (e.target.closest("[data-custom]")) {
       dates($(".dates", page).hidden);
       if (!state.dates) await pickDates($("#from"));
-    } else if (range) { dates(false); state.dates = null; state.hours = Number(range.dataset.hours); memory.set("hours", state.hours); pick($("#range"), range); await refresh(); }
-    else if (bar?.dataset.day) { state.dates = [bar.dataset.day, bar.dataset.day]; $("#tip").hidden = true; slides(); await refresh(); }
+    } else if (range) { dates(false); state.dates = null; state.hours = Number(range.dataset.hours); memory.set("hours", state.hours); toTop(); slides(); await refresh(); }
+    else if (bar?.dataset.day) { state.dates = [bar.dataset.day, bar.dataset.day]; $("#tip").hidden = true; toTop(); slides(); await refresh(); }
     else if (bar) {
       const hour = Number(bar.dataset.hour);
       $("#tip").hidden = true;
-      state.tab = "log"; state.log = { pages: Math.max(1, Math.ceil((Date.now() / 1000 - hour) / 604800)) }; state.open = new Set([hour]);
+      state.tab = "log"; state.log = { pages: Math.max(1, Math.ceil((Date.now() / 1000 - hour) / 604800)) }; state.open = new Set([hour]); state.days = new Set([dayOf(hour)]);
       await refresh();
       $(`.log [data-hour="${hour}"]`)?.scrollIntoView({ block: "center" });
     } else if (row) await openHour(Number(row.dataset.hour));
@@ -477,13 +566,63 @@ $("#bell").onclick = async () => {
   memory.set("alerts", state.alerts ? "on" : "off");
   bell();
 };
-$("#rekey").onclick = () => { state.rekey = true; show(); };
 sizes.observe($("#tabs"));
+matchMedia("(max-width: 900px)").onchange = () => { if (state.live) show(); };  // another shape of the channel list
 document.addEventListener("load", (e) => { if (e.target.tagName === "IMG") e.target.hidden = false; }, true);
-const adder = $("#adder");
-$("#add").onclick = () => { $(".wrong", adder).hidden = true; adder.showModal(); $("input", adder).focus(); };
-adder.onclick = (e) => { if (e.target === adder) adder.close(); };
-$("form", adder).onsubmit = async (e) => { e.preventDefault(); if (await send(e.target, "/api/channels", "channel")) adder.close(); };
+/* Add, remove and bring back channels, all in one place. */
+const editor = $("#editor");
+let kept = [];  // taken off while this is open: they stay where they are, so no other channel slides under the mouse
+async function editChannels() {
+  const place = new Map(state.live.channels.map((c, i) => [c.id, i]));
+  editChannels.place = editChannels.place || place;  // as on the page, and they keep their place while this is open
+  const at = (c) => editChannels.place.get(c.id) ?? 1e6, all = (await ask("/api/channels")).channels.sort((a, b) => at(a) - at(b)), on = (c) => c.active || kept.includes(c.id), group = (title, list) => list.length ? [
+    ...(title ? [{ key: title, html: `<p class="group">${title}</p>` }] : []),
+    ...list.map((c) => ({ key: c.id, html: `<div class="one${c.active ? "" : " gone"}">${face(c)}<span class="who"><span class="strong cut">${esc(c.title)}</span>${c.active ? "" : '<span class="quiet">Removed, its log is kept</span>'}</span><button class="pill" data-id="${esc(c.id)}" data-active="${c.active}">${c.active ? "Remove" : "Put back"}</button></div>` })),
+  ] : [];
+  rows($(".those", editor), [...group("", all.filter(on)), ...group("Removed earlier", all.filter((c) => !on(c)))], "div");
+  const n = all.filter((c) => c.active).length;
+  $("h2", editor).textContent = n === 1 ? "1 channel" : `${n} channels`;
+}
+$("#edit").onclick = async () => {
+  kept = [];
+  editChannels.place = null;
+  try { await editChannels(); } catch (e) { return toast(e.message); }
+  $(".wrong", editor).hidden = true;
+  editor.showModal();
+  $("input", editor).focus();
+};
+editor.onclick = async (e) => {
+  if (e.target === editor || e.target.closest("[data-close]")) return editor.close();
+  const b = e.target.closest("[data-id]");
+  if (!b) return;
+  b.disabled = true;
+  kept.push(b.dataset.id);
+  try {
+    await ask(b.dataset.active === "1" ? "/api/channels/remove" : "/api/channels/restore", { id: b.dataset.id });
+    if (state.channel === b.dataset.id) state.channel = null;
+    state.log = null;
+    await editChannels();
+    await tick();
+  } catch (err) { b.disabled = false; toast(err.message); }
+};
+/* One or several, as they come: "@one, @two" or a line each. */
+editor.onclose = () => { if (state.live && !state.live.channels.length) show(); };
+$("form", editor).onsubmit = async (e) => {
+  e.preventDefault();
+  const input = $("input", editor), button = $("form button", editor), wrong = $(".wrong", editor), missed = [];
+  const given = input.value.split(/[\s,]+/).filter(Boolean);
+  if (!given.length) return;
+  button.disabled = true;
+  wrong.hidden = true;
+  for (const channel of given) {
+    try { await ask("/api/channels", { channel }); } catch (err) { missed.push([channel, err.message]); }
+  }
+  input.value = missed.map(([c]) => c).join(" ");
+  if (missed.length) { wrong.textContent = missed[0][1]; wrong.hidden = false; }
+  button.disabled = false;
+  await editChannels();
+  tick();
+};
 /* A video's picture arrives a moment after its first views: look again a few times before leaving it grey. */
 document.addEventListener("error", (e) => {
   const img = e.target, n = Number(img.dataset?.again || 0);

@@ -2,14 +2,14 @@
 
 All your YouTube channels on one live screen, with a log of the views every video got in every hour.
 
-![The dashboard with five channels: total views, a bar for every day and the top videos](docs/dashboard.png)
+![The dashboard with eleven channels: views and how much they are up or down, a bar for every day and the newest videos](docs/dashboard.png)
 
 YouTube Studio shows you one channel at a time. This shows all of them together:
 
-- **Live:** views in the last 60 minutes, 24 hours and 48 hours, for each channel and all of them added up
-- **Any dates:** pick a first and last day and the numbers, the graph and the top videos follow
-- **Climbing now:** the videos gaining the most right now, and how many times their usual hour they are running at
-- **Hourly log:** every hour since you started it, which videos got the views, and a download for Excel or Google Sheets
+- **Live:** views in the last 60 minutes and in the time you pick, for each channel and all of them added up, and how much that is up or down on before
+- **Any time:** 24 hours, 48 hours, 7 days or your own dates. The numbers, the graph, the channels and the videos all follow
+- **Videos:** the ones climbing above their usual, the most viewed, or your newest
+- **Hourly log:** every day and hour since you started it, which videos got the views, and a download for Excel or Google Sheets
 - **Alerts:** a notification when a video takes off (3 times its usual hour)
 
 It is free with an [Algrow](https://algrow.online) plan. Everything it logs stays on your computer.

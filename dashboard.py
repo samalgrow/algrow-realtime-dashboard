@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Algrow Realtime Dashboard: live and hourly views for all your YouTube channels.
 
-    python3 dashboard.py
+    python3 dashboard.py             open it, and log views while this window is open
+    python3 dashboard.py --install   run it in the background, now and every time the computer starts
 
 Every 10 minutes it asks the Algrow API for the public view counts of your videos,
 works out what changed, and keeps the views of every video for every hour in
@@ -12,9 +13,13 @@ import csv
 import io
 import json
 import os
+import plistlib
 import re
+import signal
 import sqlite3
 import ssl
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -569,18 +574,126 @@ def handler(app, hosts):
     return Handler
 
 
+NAME = "algrow-realtime-dashboard"
+
+
+def running(address):
+    """Whether a dashboard already answers there."""
+    try:
+        with urllib.request.urlopen(address + "/api/live", timeout=5) as reply:
+            return "has_key" in json.load(reply)
+    except (OSError, ValueError):
+        return False
+
+
+def startup_file():
+    """The file this computer reads to start a program when the user signs in."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library/LaunchAgents/online.algrow.realtime-dashboard.plist"
+    if os.name == "nt":
+        return Path(os.environ["APPDATA"]) / f"Microsoft/Windows/Start Menu/Programs/Startup/{NAME}.cmd"
+    return Path.home() / f".config/systemd/user/{NAME}.service"
+
+
+def stop(store, address):
+    """Stop the background copy, if there is one."""
+    if sys.platform == "darwin":
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/online.algrow.realtime-dashboard"], capture_output=True)
+    elif os.name != "nt":
+        subprocess.run(["systemctl", "--user", "stop", NAME], capture_output=True)
+    pid = int(store.setting("pid") or 0)
+    if pid and running(address):  # only a dashboard that answers: an old number can be another program's by now
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass  # it went by itself just now
+    for _ in range(50):
+        if not running(address):
+            return
+        time.sleep(0.2)
+    sys.exit(f"Something still answers at {address}. Close it, then try again.")
+
+
+def install(options, store, address):
+    program = [sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(options.port),
+               "--host", options.host, "--data", str(Path(options.data).resolve())]
+    log = Path(options.data).resolve().parent / "dashboard.log"
+    file = startup_file()
+    stop(store, address)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        with open(file, "wb") as f:
+            plistlib.dump({"Label": "online.algrow.realtime-dashboard", "ProgramArguments": program, "RunAtLoad": True,
+                           "KeepAlive": True, "StandardOutPath": str(log), "StandardErrorPath": str(log)}, f)
+        start = ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(file)]
+    elif os.name == "nt":
+        quiet = Path(sys.executable).with_name("pythonw.exe")  # python.exe without a window
+        program[0] = str(quiet if quiet.exists() else sys.executable)
+        file.write_text('@start "" ' + " ".join(f'"{part}"' for part in program) + "\n", encoding="mbcs")
+        start = None
+        subprocess.Popen(program, close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        words = " ".join('"' + part.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"' for part in program)
+        file.write_text(f"[Unit]\nDescription=Algrow Realtime Dashboard\n\n[Service]\nExecStart={words}\nRestart=always\n"
+                        "RestartSec=5\n\n[Install]\nWantedBy=default.target\n")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        start = ["systemctl", "--user", "enable", "--now", NAME]
+    if start:
+        try:
+            done = subprocess.run(start, capture_output=True, text=True)
+        except OSError as e:
+            sys.exit(f"Couldn't start it in the background: {e}")
+        if done.returncode:
+            sys.exit(f"Couldn't start it in the background: {done.stderr.strip()}")
+    for _ in range(75):
+        if running(address):
+            print(f"Running in the background: {address}\nIt starts by itself when you sign in. To stop it for good: "
+                  "python3 dashboard.py --uninstall")
+            return
+        time.sleep(0.2)
+    sys.exit(f"It was set up but doesn't answer at {address}. What it said is in {log}")
+
+
 def main():
-    ask = argparse.ArgumentParser(description="Live and hourly views for all your YouTube channels.")
+    ask = argparse.ArgumentParser(description="Live and hourly views for all your YouTube channels.",
+                                  epilog="With ALGROW_API_KEY set, that key is saved first, so nobody has to paste it into the page.")
+    ask.add_argument("--install", action="store_true", help="run it in the background, now and at every sign-in")
+    ask.add_argument("--uninstall", action="store_true", help="stop running in the background; the log is kept")
     ask.add_argument("--port", type=int, default=4747)
     ask.add_argument("--host", default="127.0.0.1",
                      help="address to open it on; anyone who can reach another address can see the dashboard")
     ask.add_argument("--data", default=str(Path(__file__).parent / "data" / "dashboard.db"), help="database file")
     ask.add_argument("--no-browser", action="store_true", help="don't open the page")
     options = ask.parse_args()
-    app = App(options.data)
-    server = ThreadingHTTPServer((options.host, options.port), handler(app, {options.host, "localhost", "127.0.0.1"}))
-    app.checker.start()
     address = f"http://{'localhost' if options.host == '127.0.0.1' else options.host}:{options.port}"
+    app = App(options.data)
+    if options.uninstall:
+        stop(app.store, address)
+        if sys.platform not in ("darwin", "win32"):
+            subprocess.run(["systemctl", "--user", "disable", NAME], capture_output=True)
+        startup_file().unlink(missing_ok=True)
+        print("Stopped. Your log is kept.")
+        return
+    key = re.sub(r"\s", "", os.environ.get("ALGROW_API_KEY", ""))
+    if key and key != app.store.setting("key"):
+        try:
+            app.save_key(key)
+        except ApiError as e:
+            sys.exit(f"ALGROW_API_KEY: {e}")
+    if options.install:
+        return install(options, app.store, address)
+    if running(address):
+        print(f"It is already running: {address}")
+        if not options.no_browser:
+            webbrowser.open(address)
+        return
+    try:
+        server = ThreadingHTTPServer((options.host, options.port), handler(app, {options.host, "localhost", "127.0.0.1"}))
+    except OSError:
+        sys.exit(f"Another program is using port {options.port}. Try: python3 dashboard.py --port {options.port + 1}")
+    app.store.save_setting("pid", str(os.getpid()))
+    app.checker.start()
     print(f"Your dashboard: {address}\nKeep this window open: it logs views while it runs. Ctrl+C stops it.", flush=True)
     if not options.no_browser:
         webbrowser.open(address)

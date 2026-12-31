@@ -38,7 +38,10 @@ jobs:
       # The one command agents run: it answers in the background, can be run again, and is gone after --uninstall.
       - shell: bash
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then loginctl enable-linger; export XDG_RUNTIME_DIR=/run/user/$(id -u); sleep 2; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo loginctl enable-linger "$USER"; export XDG_RUNTIME_DIR=/run/user/$(id -u); sleep 2
+            python() { /usr/bin/python3 "$@"; }  # a background program doesn't get the settings GitHub's own Python needs
+          fi
           python dashboard.py --install --port 4801
           curl -sf http://localhost:4801/api/live | grep -q '"has_key": false'
           python dashboard.py --install --port 4801

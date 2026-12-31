@@ -11,7 +11,7 @@ Do all of it yourself. The user only has to give the API key.
    ```
    cd ~ && git clone https://github.com/samalgrow/algrow-realtime-dashboard && cd algrow-realtime-dashboard
    ```
-3. **Start it in the background.** It starts now and at every sign-in, on macOS, Windows and Linux. No admin rights needed. Safe to run again. On a Linux server also run `loginctl enable-linger`, or it stops when the user logs out.
+3. **Start it in the background.** It starts now and at every sign-in, on macOS, Windows and Linux. No admin rights needed. Safe to run again. On a Linux server also run `loginctl enable-linger` (with `sudo` and the user name if it is refused), or it stops when the user logs out.
    ```
    python3 dashboard.py --install
    ```

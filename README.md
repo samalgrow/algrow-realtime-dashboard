@@ -12,31 +12,33 @@ YouTube Studio shows you one channel at a time. This shows all of them together:
 
 It is free with an [Algrow](https://algrow.online) plan. Everything it logs stays on your computer.
 
-## Start it
+## Set it up
 
-You need Python 3.9 or newer ([download](https://www.python.org/downloads/)). There is nothing else to install.
+Paste this into Claude Code, Codex, Cursor or any AI agent that can run commands on your computer:
+
+```text
+Set up https://github.com/samalgrow/algrow-realtime-dashboard on this computer.
+Follow its AGENTS.md. Do everything yourself and only ask me for my API key.
+```
+
+It installs what is missing, keeps the dashboard running in the background, and gives you the link. You need an Algrow plan or the $1 trial, and an API key: https://algrow.online/settings?tab=api-keys
+
+After that, ask your agent things like "which videos got the most views between 6 and 9 pm yesterday?". It reads the log for you.
+
+**By hand:** with Python 3.9 or newer ([download](https://www.python.org/downloads/)),
 
 ```
 git clone https://github.com/samalgrow/algrow-realtime-dashboard
 cd algrow-realtime-dashboard
-python3 dashboard.py
+python3 dashboard.py --install
 ```
 
-On Windows, type `python` instead of `python3`.
-
-The dashboard opens at http://localhost:4747. Paste your Algrow API key ([get your key](https://algrow.online/settings?tab=api-keys)) and the channels you connected on Algrow are added for you. Add any other channel by its @handle.
-
-**Or let your AI do it.** Paste this into Claude Code, Codex or Cursor:
-
-```text
-Set up https://github.com/samalgrow/algrow-realtime-dashboard on this computer and start it.
-Read the README first. I will paste my API key into the page myself, so don't ask me for it.
-```
+then open http://localhost:4747 and paste your key. On Windows, type `python` instead of `python3`. Leave out `--install` to run it only while the window is open.
 
 ## Good to know
 
 - **The log starts when you start it.** YouTube doesn't give out past hours, so the first views show up after about 10 minutes and the graph fills from there.
-- **Keep it running.** It logs while the program is open and the computer is awake. When it was off, the views it missed are shared evenly over those hours and shown paler, marked as estimated.
+- **It logs while the computer is on and awake.** When it was off, the views it missed are shared evenly over those hours and shown paler, marked as estimated.
 - **It is close to live, not to the second.** It checks every 10 minutes, and YouTube itself updates public view counts in steps.
 - **It shows public numbers.** Watch time, click rate and revenue are only in YouTube Studio.
 - **Videos and Shorts are counted.** Past live streams are not.
@@ -53,18 +55,14 @@ Everything is in one file, `data/dashboard.db`, a normal SQLite database that al
 
 Removing a channel from the dashboard keeps its log. Add it again and it is all still there.
 
-## Run it all day on a server
+## On a server
 
-```
-python3 dashboard.py --no-browser
-```
-
-Then open it from your own computer through SSH: `ssh -L 4747:localhost:4747 you@your-server`, and go to http://localhost:4747.
+Run the same `--install` there, then open it from your own computer through SSH: `ssh -L 4747:localhost:4747 you@your-server`, and go to http://localhost:4747. On Linux, `loginctl enable-linger` keeps it running after you log out.
 
 `--host` opens it on another address. There is no login, so anyone who can reach that address can see the dashboard and change its channels. Only use it on a private network.
 
 ## For developers
 
-`dashboard.py` is the whole program and `web/` is the page. Tests: `python3 -m unittest`.
+See [AGENTS.md](AGENTS.md).
 
 MIT licence.

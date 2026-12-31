@@ -14,6 +14,17 @@ YouTube Studio shows you one channel at a time. This shows all of them together:
 
 It is free with an [Algrow](https://algrow.online) plan. Everything it logs stays on your computer.
 
+## It doesn't link your channels together
+
+If you run several channels and want to keep them apart, this is safe to use with all of them:
+
+- **No Google or YouTube sign-in.** It never asks for one and has nowhere to enter one. It can't touch your channels.
+- **Only public numbers.** It reads the view counts anyone can see on YouTube, so nothing shows who owns a channel. You can add any channel, yours or not.
+- **YouTube never hears from your computer.** Every number and picture comes through Algrow, and the page is blocked from loading anything from any other site. YouTube can't see that one person is watching these channels.
+- **Your list stays with you.** It is in a file on your computer. Algrow gets the requests, made with your key, and passes nothing about you on to YouTube.
+
+One thing to know: clicking a video opens it on YouTube in your browser, like any link.
+
 ## Set it up
 
 Paste this into Claude Code, Codex, Cursor or any AI agent that can run commands on your computer:

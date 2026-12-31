@@ -26,6 +26,8 @@ Then tell the user: it is at http://localhost:4747, the first views show up afte
 
 `views` at 0 in the first 10 minutes is normal: the first check only sets the starting counts.
 
+If they ask whether this links their channels together: no. There is no Google sign-in, it reads only public numbers, and neither the program nor the page contacts YouTube: everything comes through Algrow's API. The page's `Content-Security-Policy` blocks every other site. Only a click on a video opens YouTube, in their own browser. Keep it that way: don't add anything that loads from YouTube or Google, and don't open their videos for them.
+
 ## Answer questions from it
 
 All local, JSON, no login. Times are seconds since 1970 (UTC). Channel ids start with `UC`.

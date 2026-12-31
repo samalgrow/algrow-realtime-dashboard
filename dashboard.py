@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 HOUR = 3600
 CHECK_EVERY = 600         # the newest videos of every channel
@@ -46,7 +47,10 @@ WEB = Path(__file__).parent / "web"
 FILES = {"/": ("index.html", "text/html; charset=utf-8"),
          "/app.js": ("app.js", "text/javascript; charset=utf-8"),
          "/style.css": ("style.css", "text/css; charset=utf-8"),
+         "/inter.woff2": ("inter.woff2", "font/woff2"),
          "/algrow.png": ("algrow.png", "image/png")}
+# The browser may load nothing from anywhere but this program: not YouTube, not Google, nobody.
+ONLY_HERE = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT);
@@ -116,6 +120,8 @@ class Store:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.pictures = path.parent / "pictures"  # thumbnails and channel pictures, <id>.jpg
+        self.pictures.mkdir(exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
         os.chmod(path, 0o600)  # it holds the API key
         self.db.row_factory = sqlite3.Row
@@ -203,7 +209,7 @@ class Algrow:
                 wait = 60 - (now - self.sent[0])
             time.sleep(wait)
 
-    def call(self, path, body=None, key=None):
+    def call(self, path, body=None, key=None, raw=False):
         self._wait_turn()
         request = urllib.request.Request(
             API + path, data=json.dumps(body).encode() if body is not None else None,
@@ -211,7 +217,7 @@ class Algrow:
                      "User-Agent": "algrow-realtime-dashboard/1.0"})
         try:
             with urllib.request.urlopen(request, timeout=120, context=self.certificates) as reply:
-                return json.load(reply)
+                return reply.read() if raw else json.load(reply)
         except urllib.error.HTTPError as e:
             try:
                 answer = json.load(e)
@@ -248,6 +254,7 @@ class Checker:
         self.wake, self.running, self.next_check = threading.Event(), False, None
         self.tried = {}  # channel id: when it was last asked for, so one that fails also waits its 10 minutes
         self.tried_full, self.sizes = {}, {}
+        self.no_picture = set()
 
     def start(self):
         for loop in (self.newest, self.everything):
@@ -272,7 +279,37 @@ class Checker:
         try:
             self.store.record(channel["id"], self.api.videos(channel["id"], NEWEST, tabs), int(time.time()), False)
         except Exception as e:
-            self.failed(channel, e)
+            return self.failed(channel, e)
+        self.get_pictures(channel["id"])
+
+    def get_pictures(self, channel_id):
+        """Pictures come through Algrow and are kept here, so the page never loads one from YouTube. Each video that
+        has gained views (only those are shown) is asked for once, the channel's own picture once a day."""
+        folder = self.store.pictures
+        try:
+            face = folder / f"{channel_id}.jpg"
+            if not face.exists() or time.time() - face.stat().st_mtime > 24 * HOUR:
+                face.write_bytes(self.api.call(f"/api/channels/{channel_id}/avatar", raw=True))
+            ids = [r["video_id"] for r in self.store.rows(
+                "SELECT video_id FROM hourly_views WHERE channel_id = ? GROUP BY video_id ORDER BY MAX(hour) DESC", (channel_id,))]
+            missing = [v for v in ids if v not in self.no_picture and not (folder / f"{v}.jpg").exists()]
+            for i in range(0, len(missing), 100):
+                part = missing[i:i + 100]
+                try:
+                    packed = self.api.call("/api/youtube-scraper/thumbnails", {"video_ids": part, "size": "small"}, raw=True)
+                except ApiError as e:
+                    if e.status == 502:  # none of these has a picture
+                        self.no_picture.update(part)
+                        continue
+                    raise
+                self.no_picture.update(part)
+                with ZipFile(io.BytesIO(packed)) as pictures:
+                    for name in pictures.namelist():
+                        video = name[-15:-4]  # 001-<title>-<video id>.jpg
+                        if video in part:
+                            (folder / f"{video}.jpg").write_bytes(pictures.read(name))
+        except (ApiError, OSError, BadZipFile) as e:
+            print(f"Pictures: {e}")  # the log goes on without them
 
     def check_everything(self, channel):
         """The channel's own numbers and every video. The live numbers go on without it, so a failure waits an hour."""
@@ -285,6 +322,7 @@ class Checker:
             size = self.sizes.get(channel["id"], 0)
             found = self.api.videos(channel["id"], EVERY_VIDEO[size])
             self.store.record(channel["id"], found, int(time.time()), True)
+            self.get_pictures(channel["id"])
         except ApiError as e:
             if e.status == 0 or e.status >= 500:
                 self.sizes[channel["id"]] = min(self.sizes.get(channel["id"], 0) + 1, len(EVERY_VIDEO) - 1)
@@ -317,6 +355,8 @@ class Checker:
             self.wake.wait(wait)
 
     def everything(self):
+        for c in self.channels():
+            self.get_pictures(c["id"])
         while True:
             with ThreadPoolExecutor(2) as pool:
                 list(pool.map(self.check_everything, [c for c in self.channels() if self.full_due(c)]))
@@ -348,6 +388,7 @@ class Views:
                          + by_hour.get(this_hour - n * HOUR, 0) * (1 - passed))
 
         for c in channels:
+            c["avatar"] = (self.store.pictures / f"{c['id']}.jpg").exists()
             mine = by_channel[c["id"]]
             c["h1"] = last(mine, 1)
         picked = [c for c in channels if channel_id in (None, c["id"])]
@@ -498,13 +539,15 @@ class App:
 
 def handler(app, hosts):
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, body, kind="application/json", status=200, extra=()):
+        def reply(self, body, kind="application/json", status=200, extra=(), keep="no-store"):
             body = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", keep)
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", ONLY_HERE)
+            self.send_header("Referrer-Policy", "no-referrer")
             for name, value in extra:
                 self.send_header(name, value)
             self.end_headers()
@@ -528,6 +571,12 @@ def handler(app, hosts):
                 if url.path in FILES:
                     name, kind = FILES[url.path]
                     self.reply((WEB / name).read_bytes(), kind)
+                elif re.fullmatch(r"/picture/[\w-]{11,24}\.jpg", url.path):
+                    picture = app.store.pictures / url.path.rsplit("/", 1)[1]
+                    if picture.exists():
+                        self.reply(picture.read_bytes(), "image/jpeg", keep="max-age=86400")
+                    else:
+                        self.reply({"error": "Not found"}, status=404)
                 elif url.path == "/api/live":
                     dates = (int(asked["from"]), int(asked["to"])) if "from" in asked else ()
                     self.reply(app.views.live(channel, min(max(int(asked.get("hours", 48)), 1), 168), *dates))

@@ -1,4 +1,5 @@
 """python3 -m unittest: the counting rules, and the whole program against a stand-in for the API."""
+import io
 import json
 import re
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 import unittest.mock
 import urllib.error
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -133,6 +135,8 @@ class StandIn(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(body).encode())
 
     def do_GET(self):
+        if self.path.endswith("/avatar"):
+            return self.answer({"error": "none"}, 404)
         StandIn.seen.append(self.path)
         if self.headers["Authorization"] != "Bearer good":
             return self.answer({"success": False, "code": "invalid_api_key", "error": "Invalid or inactive API key"}, 401)
@@ -244,6 +248,33 @@ class WholeProgram(unittest.TestCase):
                 self.app.checker.check_everything(channel)
         self.assertEqual(asked, [5000, 1000, 200, 200])
         self.assertIsNone(self.app.store.rows("SELECT error FROM channels")[0]["error"])
+
+    def test_pictures_come_through_algrow_once_and_the_page_loads_nothing_else(self):
+        self.app.store.save_setting("key", "good")
+        self.app.store.add_channel("UCa", "Mine")
+        now, vid = int(time.time()), "abcdefghijk"
+        self.app.store.record("UCa", [video(5, vid)], now - 600, True)
+        self.app.store.record("UCa", [video(9, vid)], now, False)
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as z:
+            z.writestr(f"001-{vid}.jpg", b"thumb")
+            z.writestr("002-../../../evil0.jpg", b"no")
+        asked = []
+
+        def call(path, body=None, key=None, raw=False):
+            asked.append((path, body))
+            return packed.getvalue() if body else b"face"
+        with unittest.mock.patch.object(self.app.api, "call", call):
+            self.app.checker.get_pictures("UCa")
+            self.app.checker.get_pictures("UCa")
+        self.assertEqual(asked, [("/api/channels/UCa/avatar", None),
+                                 ("/api/youtube-scraper/thumbnails", {"video_ids": [vid], "size": "small"})])
+        self.assertEqual(self.ask(f"/picture/{vid}.jpg"), (200, "thumb"))
+        self.assertEqual(sorted(p.name for p in self.app.store.pictures.iterdir()), ["UCa.jpg", f"{vid}.jpg"])
+        self.assertEqual(self.ask("/picture/..%2F..%2Fdashboard.jpg")[0], 404)
+        for name in ("index.html", "style.css", "app.js"):
+            text = (dashboard.WEB / name).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"(?:src|url|fetch|import)\W{1,3}https?://", text), [], name)
 
     def test_other_sites_cannot_use_it(self):
         self.assertEqual(self.ask("/api/live", Host="evil.example")[0], 403)

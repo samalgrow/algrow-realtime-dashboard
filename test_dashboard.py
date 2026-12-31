@@ -502,6 +502,10 @@ class WholeProgram(unittest.TestCase):
             with self.assertRaises(dashboard.ApiError):
                 self.app.api.call("/x", raw=True)
 
+    def test_it_starts_without_looking_up_names(self):
+        with unittest.mock.patch("socket.getfqdn", side_effect=AssertionError("35 seconds on a Mac")):
+            dashboard.LocalServer(("127.0.0.1", 0), dashboard.handler(self.app, {"127.0.0.1"})).server_close()
+
     def test_one_connection_serves_many_requests(self):
         line = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         for path, status in (("/", 200), ("/app.js", 200), ("/api/live", 200), ("/picture/abcdefghijk.jpg", 404), ("/api/log", 200)):

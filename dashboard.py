@@ -17,6 +17,7 @@ import plistlib
 import re
 import signal
 import socket
+import socketserver
 import sqlite3
 import ssl
 import subprocess
@@ -868,6 +869,11 @@ class LocalServer(ThreadingHTTPServer):
     # On Windows this lets a second copy open the same port without an error.
     allow_reuse_address = os.name != "nt"
     request_queue_size = 128
+
+    def server_bind(self):
+        """Without the look-up of this computer's name that Python does here: it takes a Mac 35 seconds, for nothing."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class LocalServer6(LocalServer):

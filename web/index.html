@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Realtime · Algrow</title>
+<link rel="icon" href="/algrow.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="bar" hidden>
+  <img src="/algrow.png" alt="Algrow" width="28" height="28">
+  <div class="switch" id="tabs">
+    <span class="slide"></span>
+    <button data-tab="live">Live</button>
+    <button data-tab="log">Hourly log</button>
+  </div>
+  <span class="quiet cut" id="checked"></span>
+  <button class="pill" id="rekey" hidden>Change key</button>
+  <button class="round" id="bell"></button>
+  <button class="pill" id="add">Add channel</button>
+</header>
+<main id="page"></main>
+<div id="tip" hidden></div>
+<div id="toast" role="status" hidden></div>
+<dialog id="adder">
+  <form method="dialog">
+    <label for="handle">Add a channel</label>
+    <div class="field"><input id="handle" placeholder="@handle or link" autocomplete="off" spellcheck="false"><button class="pill main">Add</button></div>
+    <p class="wrong" hidden></p>
+  </form>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>

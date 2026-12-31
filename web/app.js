@@ -106,6 +106,7 @@ function frame() {
     </div><div id="chart"></div></section>
     <section class="card list videos scroll"></section></div>`;
   slides();
+  if ($("#range")) sizes.observe($("#range"));
 }
 function slides() {
   pick($("#tabs"), $(`[data-tab=${state.tab}]`));
@@ -145,12 +146,12 @@ function chart(live) {
     b.setAttribute("aria-label", `${when}: ${h.before ? "not logged yet" : `${full(h.views)} views`}`);
   });
   const at = [0, .25, .5, .75].map((p) => live.hours[Math.round(p * live.hours.length)].hour);
-  $(".axis", box).innerHTML = at.map((t) => `<span>${live.hours.length > 24 ? `${new Date(t * 1000).toLocaleDateString([], { weekday: "short" })} ${clock(t)}` : clock(t)}</span>`).join("") + "<span>Now</span>";
+  $(".axis", box).innerHTML = at.map((t) => `<span>${live.hours.length > 24 ? `${new Date(t * 1000).toLocaleDateString([], { weekday: "short" })} ${new Date(t * 1000).toLocaleTimeString([], { hour: "numeric" })}` : clock(t)}</span>`).join("") + "<span>Now</span>";
 }
 
 function videos(live) {
   const box = $(".videos", page);
-  const waiting = !live.since ? "Reading your videos…" : live.now - live.since < 1500 ? `Logging since ${clock(live.since)}. The first views show up after the next check${live.next_check ? `, around ${clock(live.next_check + 30)}` : ""}.` : "No new views in the last 24 hours.";
+  const waiting = !live.since ? "Reading your videos…" : live.now - live.since < 1500 ? `Logging since ${clock(live.since)}. The first views show up after the next check${live.next_check ? `, around ${clock(live.next_check + 30)}` : ""}.` : live.now - live.since < 86400 ? "No new views yet." : "No new views in the last 24 hours.";
   const html = `<div class="row titles"><h2>Climbing now</h2><span class="end">60 min</span><span class="end wide">${sinceDay(live)}</span><span class="end wide">All views</span></div>`
     + (live.videos.length ? live.videos.map((v) => `<a class="row" href="${link(v)}" target="_blank" rel="noopener">${videoCell(v, state.channel ? "" : v.channel)}
       <span class="end strong">${v.times >= 2 ? `<span class="times" title="${v.times} times its usual hour">${v.times >= 10 ? Math.round(v.times) : v.times}x</span>` : ""}${short(v.h1)}</span>
@@ -300,7 +301,8 @@ $("#bell").onclick = async () => {
   bell();
 };
 $("#rekey").onclick = () => { state.rekey = true; show(); };
-document.fonts?.ready.then(() => { if (!$("#bar").hidden) slides(); });
+const sizes = new ResizeObserver(() => { if (!$("#bar").hidden) slides(); });  // the font arrives after the first paint
+sizes.observe($("#tabs"));
 const adder = $("#adder");
 $("#add").onclick = () => { $(".wrong", adder).hidden = true; adder.showModal(); $("input", adder).focus(); };
 adder.onclick = (e) => { if (e.target === adder) adder.close(); };

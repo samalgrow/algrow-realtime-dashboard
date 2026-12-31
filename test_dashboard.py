@@ -152,6 +152,7 @@ class WholeProgram(unittest.TestCase):
         for server in (self.api, self.server):
             server.shutdown()
             server.server_close()
+        self.app.store.db.close()
         self.folder.cleanup()
 
     def ask(self, path, body=None, **headers):

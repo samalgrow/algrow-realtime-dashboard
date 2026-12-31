@@ -85,7 +85,7 @@ form .wrong { margin-top: 12px; }
 .bars .guess i { background: color-mix(in srgb, var(--accent) 35%, var(--panel)); }
 .bars .none i { background: var(--fill); }
 .bars button:hover i { filter: brightness(1.35); }
-.axis { display: flex; justify-content: space-between; color: var(--muted); margin-top: 8px; font-size: 12px; line-height: 16px; }
+.axis { display: flex; justify-content: space-between; color: var(--muted); margin-top: 8px; white-space: nowrap; font-size: 12px; line-height: 16px; }
 
 /* Videos and the log */
 .list { padding: 8px; display: flex; flex-direction: column; }
@@ -139,7 +139,7 @@ dialog label { display: block; margin-bottom: 16px; }
   #checked { display: none; }
   #checked.wrong { display: block; order: 9; width: 100%; margin: 0; white-space: normal; }
   #bell { margin-left: auto; }
-  .channels { display: flex; overflow-x: auto; }
+  nav.channels { display: flex; overflow-x: auto; }
   .channels .head { display: none; }
   .channel { flex: none; width: 200px; }
   main { grid-template-columns: minmax(0, 1fr); padding: 0 16px 16px; }
@@ -156,4 +156,5 @@ dialog label { display: block; margin-bottom: 16px; }
   .log .track, .log button.row img { display: none; }
   .log button.row .strong.end { text-align: left; }
   .inside { padding-left: 0; }
+  .inside .row { grid-template-columns: minmax(0, 1fr) auto; }
 }

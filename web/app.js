@@ -56,7 +56,7 @@ function pick(group, chosen) {
   slide.style.transform = `translateX(${chosen.offsetLeft}px)`;
 }
 
-const thumb = (id) => `<img src="https://i.ytimg.com/vi/${esc(id)}/mqdefault.jpg" alt="" loading="lazy">`;
+const thumb = (id) => `<img src="/picture/${esc(id)}.jpg" alt="" loading="lazy">`;
 const videoCell = (v, under) => `<span class="video">${thumb(v.id)}<span><span class="strong cut">${esc(v.title)}</span>${under ? `<span class="quiet cut">${esc(under)}</span>` : ""}</span></span>`;
 const link = (v) => `https://www.youtube.com/${v.kind === "short" ? "shorts/" : "watch?v="}${encodeURIComponent(v.id)}`;
 
@@ -122,7 +122,7 @@ function slides() {
 function channels() {
   const all = state.live.channels, box = $(".channels", page);
   const row = (c) => `<div class="channel ${c.id ? "can" : ""} ${state.channel === c.id ? "on" : ""}" data-id="${esc(c.id || "")}">
-    <button aria-pressed="${state.channel === c.id}">${c.avatar ? `<img class="face" src="${esc(c.avatar)}" alt="" referrerpolicy="no-referrer">` : `<span class="face">${c.id ? esc([...c.title][0] || "") : ICONS.all}</span>`}
+    <button aria-pressed="${state.channel === c.id}">${c.avatar ? `<img class="face" src="/picture/${esc(c.id)}.jpg" alt="">` : `<span class="face">${c.id ? esc([...c.title][0] || "") : ICONS.all}</span>`}
     <span class="who"><span class="name cut">${esc(c.title)}</span>${c.error ? `<span class="wrong cut" title="${esc(c.error)}">${esc(c.error)}</span>` : `<span class="quiet cut">${esc(c.under)}</span>`}</span>
     <span class="gain">${c.first_check || !c.id ? short(c.h1) : ""}</span></button>
     ${c.id ? `<button class="round" data-remove aria-label="Remove ${esc(c.title)}">${ICONS.close}</button>` : ""}</div>`;
@@ -371,6 +371,13 @@ const adder = $("#adder");
 $("#add").onclick = () => { $(".wrong", adder).hidden = true; adder.showModal(); $("input", adder).focus(); };
 adder.onclick = (e) => { if (e.target === adder) adder.close(); };
 $("form", adder).onsubmit = async (e) => { e.preventDefault(); if (await send(e.target, "/api/channels", "channel")) adder.close(); };
-document.addEventListener("error", (e) => { if (e.target.tagName === "IMG") e.target.style.visibility = "hidden"; }, true);
+/* A video's picture arrives a moment after its first views: look again a few times before leaving it blank. */
+document.addEventListener("error", (e) => {
+  const img = e.target, n = Number(img.dataset?.again || 0);
+  if (img.tagName !== "IMG") return;
+  img.style.visibility = "hidden";
+  if (n < 6) setTimeout(() => { img.dataset.again = n + 1; img.src = `${img.src.split("?")[0]}?${n + 1}`; }, 5000);
+}, true);
+document.addEventListener("load", (e) => { if (e.target.tagName === "IMG") e.target.style.visibility = ""; }, true);
 bell();
 tick();

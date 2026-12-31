@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 import threading
 import time
 import urllib.error
@@ -62,6 +63,15 @@ CREATE INDEX IF NOT EXISTS hourly_lookup ON hourly_views (hour, channel_id, vide
 CREATE TABLE IF NOT EXISTS estimated_hours (
     channel_id TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY (channel_id, hour)) WITHOUT ROWID;
 """
+
+
+def certificates():
+    """Python from python.org on a Mac has no certificates of its own until a second installer is run, and then every
+    https address fails. macOS keeps a list in this file, so use that as well."""
+    context = ssl.create_default_context()
+    if os.path.exists("/etc/ssl/cert.pem"):
+        context.load_verify_locations("/etc/ssl/cert.pem")
+    return context
 
 
 class ApiError(Exception):
@@ -175,6 +185,7 @@ class Algrow:
 
     def __init__(self, store):
         self.store, self.lock, self.sent = store, threading.Lock(), []
+        self.certificates = certificates()
 
     def _wait_turn(self):
         while True:
@@ -194,7 +205,7 @@ class Algrow:
             headers={"Authorization": f"Bearer {key or self.store.setting('key')}", "Content-Type": "application/json",
                      "User-Agent": "algrow-realtime-dashboard/1.0"})
         try:
-            with urllib.request.urlopen(request, timeout=120) as reply:
+            with urllib.request.urlopen(request, timeout=120, context=self.certificates) as reply:
                 return json.load(reply)
         except urllib.error.HTTPError as e:
             try:
@@ -203,7 +214,10 @@ class Algrow:
                 answer = {}
             raise ApiError(e.code, answer.get("error") or "Algrow couldn't answer. Trying again soon.",
                            answer.get("code"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+                raise ApiError(0, "Python on this computer has no security certificates. On a Mac, open Applications, "
+                                  "then the Python folder, and double-click Install Certificates.command.")
             raise ApiError(0, "Can't reach Algrow. Check your internet connection.")
 
     def videos(self, channel_id, limit):

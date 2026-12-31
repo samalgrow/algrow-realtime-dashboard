@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -93,6 +94,20 @@ class Counting(unittest.TestCase):
         self.store.add_channel("UC1", "One")
         self.assertEqual(self.hours(), {T0: 100})
         self.assertEqual(self.store.rows("SELECT active FROM channels")[0]["active"], 0)
+
+    def test_picked_dates_show_only_those_hours(self):
+        self.check(T0, video(5000), video(100, "v2"))
+        for n in range(1, 60):
+            self.check(T0 + n * HOUR, video(5000 + n), video(100 + 2 * n, "v2"))
+        views = dashboard.Views(self.store, dashboard.Checker(self.store, None))
+        with unittest.mock.patch("time.time", return_value=T0 + 59 * HOUR):
+            live = views.live(None, 48, T0 + 10 * HOUR, T0 + 34 * HOUR)
+            self.assertEqual((live["range"], len(live["hours"])), (72, 24))
+            self.assertEqual([(v["id"], v["gained"]) for v in live["videos"]], [("v2", 48), ("v1", 24)])
+            self.assertEqual(live["h24"], 72)
+            # An end after now stops at this hour.
+            self.assertEqual(views.live(None, 48, T0 + 50 * HOUR, T0 + 99 * HOUR)["hours"][-1]["hour"], T0 + 59 * HOUR)
+            self.assertEqual(views.live(None, 48)["range"], None)
 
     def test_log_pages_start_at_midnight_and_miss_no_hour(self):
         self.check(T0, video(5000))

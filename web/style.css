@@ -160,6 +160,15 @@ dialog[open] { display: flex; flex-direction: column; gap: 16px; animation: in .
 dialog .titles { display: flex; justify-content: space-between; align-items: center; }
 dialog h2 { font-size: 20px; line-height: 28px; }
 dialog .titles .pill { color: var(--fg); }
+.hosted { display: flex; align-items: center; gap: 12px; cursor: pointer; }
+.hosted[hidden] { display: none; }
+.hosted .who { flex: 1; min-width: 0; display: grid; }
+.hosted input { appearance: none; flex: none; width: 40px; height: 24px; margin: 0; border-radius: 12px; background: var(--fill); cursor: inherit; transition: background .16s var(--ease); }
+.hosted input::before { content: ""; display: block; width: 16px; height: 16px; margin: 4px; border-radius: 8px; background: var(--fg); transition: transform .16s var(--ease); }
+.hosted input:checked { background: var(--accent); }
+.hosted input:checked::before { transform: translateX(16px); }
+.hosted:has(:disabled) { cursor: default; }
+.hosted input:disabled:not(:checked) { opacity: .45; }
 .those { flex: 1 1 auto; margin: 0 -8px; }
 .those .group { padding: 8px 8px 4px; }
 .those div + div > .group { padding-top: 24px; }

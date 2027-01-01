@@ -28,6 +28,8 @@ Then tell the user: it is at http://localhost:4747, the first views show up afte
 
 If they ask whether this links their channels together: no. There is no Google sign-in, it reads only public numbers, and neither the program nor the page contacts YouTube: everything comes through Algrow's API. The page's `Content-Security-Policy` blocks every other site. Only a click on a video opens YouTube, in their own browser. Keep it that way: don't add anything that loads from YouTube or Google, and don't open their videos for them.
 
+**Logging while the computer is off.** Algrow can log the same channels every hour too, and the dashboard fetches the hours it missed. It is off by default because Algrow then stores the list of channels under the user's account, so ask before you switch it on: `curl -s -X POST http://localhost:4747/api/hosted -d '{"on": true}'`. `"hosted": null` means it isn't open for this account yet. `waiting` = channels without a spot (1,000 in all, first come first served). `{"on": false}` stops it.
+
 ## Answer questions from it
 
 All local, JSON, no login. Times are seconds since 1970 (UTC). Channel ids start with `UC`.
@@ -36,7 +38,7 @@ All local, JSON, no login. Times are seconds since 1970 (UTC). Channel ids start
 |---|---|
 | `GET /api/live?channel=UC...&hours=24` | views in the last hour (`h1`) and in the last `hours` (24, 48 or 168: `views`), `h1_change` and `change` = percent more or less than the same hour yesterday and the same time before (null when the log is too short), the same for every channel, views per hour, and the videos. `order=climbing` (default; the first `climbing` of them are above their usual or new), `top` or `newest`. `times` = how many times its usual hour. Leave out `channel` for all of them, add `videos=50` for only the first 50 |
 | `GET /api/live?from=T&to=T` | the same between two times, most viewed videos first |
-| `GET /api/channels` | every channel, also the removed ones (`active: 0`) |
+| `GET /api/channels` | every channel, also the removed ones (`active: 0`), and `hosted`: whether Algrow logs them too |
 | `GET /api/log?channel=UC...` | hour by hour, newest first, with each hour's top video. `older` is the `before` of the next page |
 | `GET /api/hour?hour=T` | every video that gained views in that hour |
 | `GET /hourly-views.csv?from=T&to=T` | the log as a spreadsheet, all of it without dates. Excel shows about 1 million rows |
@@ -61,7 +63,7 @@ An hour in `estimated_hours` was not measured: the dashboard was off, and the vi
 | `Daily API request limit reached` | nothing: it goes on by itself when the limit resets |
 | `Another program is using port 4747` | add `--port 4748` to the command, and use that port in every address |
 | set up but doesn't answer | read `data/dashboard.log` |
-| hours marked as estimated | the computer was asleep or off. Suggest a computer that stays on |
+| hours marked as estimated | the computer was asleep or off. Suggest "Log while this computer is off" (above), or a computer that stays on |
 
 Update: `git pull && python3 dashboard.py --install`. It keeps the log, the key, the port and the host. Stop for good: `python3 dashboard.py --uninstall` (the log is kept).
 

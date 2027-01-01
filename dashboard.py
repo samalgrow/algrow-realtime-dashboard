@@ -51,6 +51,7 @@ LONGEST = 366 * 24 * HOUR  # the most one graph shows
 DAY = 24 * HOUR
 RISING, RISING_VIEWS = 3, 100  # a video is taking off at 3 times its usual hour, from 100 views an hour
 CLIMBING, CLIMBING_VIEWS = 1.5, 20  # and climbing from here
+CATCH_UP = 1.5 * HOUR     # off for longer than this: ask for the hours Algrow logged meanwhile
 ENOUGH_TO_COMPARE = 50         # fewer views before than this, and a percentage says nothing
 API = os.environ.get("ALGROW_API_URL", "https://api.algrow.online")
 WEB = Path(__file__).parent / "web"
@@ -228,12 +229,13 @@ class Store:
         self.run("""INSERT INTO channels (id, title, avatar, subscribers) VALUES (?, ?, ?, ?)
                     ON CONFLICT (id) DO NOTHING""", (channel_id, title, avatar, subscribers))
 
-    def record(self, channel_id, found, now, full):
-        """Save one check of a channel. `found` = [{id, kind, title, published, views}]."""
+    def record(self, channel_id, found, now, full, gap=GAP):
+        """Save one check of a channel. `found` = [{id, kind, title, published, views}]. `gap`: a longer silence before
+        it makes its hours estimated."""
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self._record(channel_id, found, now, full)
+                self._record(channel_id, found, now, full, gap)
                 self.db.execute("COMMIT")
             except BaseException:
                 if self.db.in_transaction:
@@ -241,7 +243,7 @@ class Store:
                 raise
             self.version += 1
 
-    def _record(self, channel_id, found, now, full):
+    def _record(self, channel_id, found, now, full, gap):
         db = self.db
         channel = db.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
         first, last = channel["first_check"], channel["last_check"]
@@ -290,7 +292,7 @@ class Store:
                           lower_at = ? WHERE n = ?""", (owner, v["title"], views, now, since, low, low_at, old["n"]))
         self._add(gains)
         db.execute("DELETE FROM estimated_hours WHERE channel_id = ? AND hour > ?", (channel_id, now))  # a clock that ran fast
-        if last and now - last > GAP:
+        if last and now - last > gap:
             db.executemany("INSERT OR IGNORE INTO estimated_hours VALUES (?, ?)",
                            [(channel_id, hour) for hour in range(hour_of(last), now, HOUR)])
         db.execute("""UPDATE channels SET first_check = COALESCE(first_check, ?), last_check = ?,
@@ -330,10 +332,10 @@ class Algrow:
                 wait = 60 - (now - self.sent[0])
             time.sleep(wait)
 
-    def call(self, path, body=None, key=None, raw=False):
+    def call(self, path, body=None, key=None, raw=False, method=None):
         self._wait_turn()
         request = urllib.request.Request(
-            API + path, data=json.dumps(body).encode() if body is not None else None,
+            API + path, data=json.dumps(body).encode() if body is not None else None, method=method,
             headers={"Authorization": f"Bearer {key or self.store.setting('key')}", "Content-Type": "application/json",
                      "User-Agent": "algrow-realtime-dashboard/1.0"})
         try:
@@ -376,6 +378,8 @@ class Checker:
         self.tried = {}  # channel id: when it was last asked for, so one that fails also waits its 10 minutes
         self.tried_full, self.sizes = {}, {}  # sizes: channel id -> (place in EVERY_VIDEO, since when)
         self.no_picture = {}  # id: when it was last asked for
+        self.behind = {}  # channel id: times in a row Algrow's log could not be read
+        self.hosted = None  # the log kept on Algrow: its answer to /api/view-log, None while there is none to use
 
     def start(self):
         for step in (self.newest, self.everything, self.get_pictures):
@@ -417,10 +421,14 @@ class Checker:
         """The newest videos. A channel with no Shorts (or only Shorts) is asked for the other kind once an hour."""
         self.tried[channel["id"]] = time.time()
         try:
+            caught_up = self.catch_up(channel)
+            if caught_up:
+                channel = self.store.rows("SELECT * FROM channels WHERE id = ?", (channel["id"],))[0]
             kinds = {r["kind"] for r in self.store.rows("SELECT DISTINCT kind FROM videos WHERE channel_id = ?",
                                                         (channel["id"],))} if channel["last_full"] else None
             tabs = [tab for tab, kind in (("videos", "long"), ("shorts", "short")) if not kinds or kind in kinds]
-            self.store.record(channel["id"], self.api.videos(channel["id"], NEWEST, tabs), int(time.time()), False)
+            self.store.record(channel["id"], self.api.videos(channel["id"], NEWEST, tabs), int(time.time()), False,
+                              CATCH_UP if caught_up else GAP)
         except Exception as e:
             self.failed(channel, e)
 
@@ -446,6 +454,65 @@ class Checker:
             return
         self.store.record(channel["id"], found, int(time.time()), True)
 
+    def catch_up(self, channel):
+        """Log the hours this computer was off from the reads Algrow kept, each as if it was made here. True if any."""
+        if not self.store.setting("hosted") or self.since(channel["last_check"]) < CATCH_UP:
+            return False
+        after, known, more, any_read = channel["last_check"] or 0, None, True, False
+        while more:
+            try:
+                page = self.api.call(f"/api/view-log/channels/{channel['id']}/reads?after={after}")
+            except ApiError as e:
+                # Going on without it spreads the missed views evenly over those hours, so it gets three tries.
+                self.behind[channel["id"]] = self.behind.get(channel["id"], 0) + 1
+                if e.status in (403, 404) or e.status and self.behind[channel["id"]] > 2:
+                    return any_read
+                raise
+            if known is None:
+                known = {v["id"]: v for v in self.store.rows(
+                    "SELECT id, kind, title, published, views FROM videos WHERE channel_id = ?", (channel["id"],))}
+            for read in page["reads"]:
+                for vid, views in read["counts"].items():
+                    known[vid] = {"id": vid, **page["videos"][vid], "views": views}
+                missed = set(read["missed"])
+                self.store.record(channel["id"], [v for v in known.values() if v["id"] not in missed], read["at"], True, CATCH_UP)
+                after, any_read = read["at"], True
+            more = page["more"] and page["reads"]
+        self.behind.pop(channel["id"], None)
+        return any_read
+
+    def sync(self):
+        """Ask Algrow about the log it keeps, and have it keep the channels shown here while that is switched on."""
+        if not self.store.setting("key"):
+            return
+        drop = json.loads(self.store.setting("hosted_drop") or "[]")
+        try:
+            answer, waiting = self.api.call("/api/view-log"), 0
+            there, active = {c["channel_id"] for c in answer["channels"]}, {c["id"] for c in self.channels()}
+            on = self.store.setting("hosted")
+            for c in drop:
+                if c in there and not (on and c in active):
+                    answer = self.api.call(f"/api/view-log/channels/{c}", method="DELETE")
+            if drop:
+                self.store.save_setting("hosted_drop", "")
+            for c in sorted(active - there) if on else ():
+                try:
+                    answer = self.api.call(f"/api/view-log/channels/{c}", method="PUT")
+                except ApiError as e:
+                    if e.status != 409:
+                        raise
+                    waiting += 1
+        except ApiError as e:
+            if e.status in (403, 404):
+                self.hosted = None
+            return
+        self.hosted = {"spots": answer["spots"], "spots_left": answer["spots_left"], "waiting": waiting}
+
+    def drop(self, ids):
+        """Have Algrow stop logging these. Kept until it has heard it."""
+        before = json.loads(self.store.setting("hosted_drop") or "[]")
+        self.store.save_setting("hosted_drop", json.dumps(sorted({*before, *ids})))
+
     def full_due(self, channel):
         if not channel["last_check"]:
             return False  # its newest videos come first
@@ -457,6 +524,7 @@ class Checker:
 
     def newest(self):
         self.wake.clear()
+        self.sync()
         # A channel just added is read now; the others keep their own 10 minutes.
         due = [c for c in self.channels() if self.since(c["last_check"], self.tried.get(c["id"])) >= CHECK_EVERY - 30]
         self.running = bool(due)
@@ -814,10 +882,27 @@ class App:
         self.store.save_setting("key", key)
         for c in mine:
             self.store.add_channel(c["channel_id"], c["name"], c.get("avatar_url"), c.get("subscriber_count"))
+        try:  # a log kept on Algrow comes back on a new computer, before the first check here
+            kept = self.api.call("/api/view-log", key=key)["channels"]
+        except ApiError:
+            kept = []
+        for c in kept:
+            self.store.add_channel(c["channel_id"], c["title"] or c["channel_id"])
+        if kept:
+            self.store.save_setting("hosted", "1")
         self.checker.tried.clear()
         self.checker.tried_full.clear()
         self.checker.no_picture.clear()
         self.checker.wake.set()
+
+    def keep_on_algrow(self, on):
+        self.store.save_setting("hosted", "1" if on else "")
+        if not on:
+            self.checker.drop([c["id"] for c in self.store.rows("SELECT id FROM channels")])
+        self.checker.sync()
+
+    def hosted(self):
+        return self.checker.hosted and {**self.checker.hosted, "on": bool(self.store.setting("hosted"))}
 
     def add(self, text):
         try:
@@ -891,7 +976,8 @@ def handler(app, hosts):
                                               order=asked.get("order")))
                 elif url.path == "/api/channels":
                     rows = app.store.rows("SELECT id, title, active FROM channels ORDER BY title COLLATE NOCASE")
-                    self.reply({"channels": [{**c, "avatar": (app.store.pictures / f"{c['id']}.jpg").exists()} for c in rows]})
+                    self.reply({"channels": [{**c, "avatar": (app.store.pictures / f"{c['id']}.jpg").exists()} for c in rows],
+                                "hosted": app.hosted()})
                 elif url.path == "/api/log":
                     self.reply(app.views.log(channel, *(int(asked[k]) if asked.get(k) else None for k in ("before", "from"))))
                 elif url.path == "/api/hour":
@@ -931,7 +1017,13 @@ def handler(app, hosts):
                     self.reply({"id": app.add(sent["channel"].strip())})
                 elif self.path == "/api/channels/remove":
                     app.store.run("UPDATE channels SET active = 0 WHERE id = ?", (sent["id"],))
+                    if app.store.setting("hosted"):
+                        app.checker.drop([sent["id"]])
+                        app.checker.wake.set()
                     self.reply({"ok": True})
+                elif self.path == "/api/hosted":
+                    app.keep_on_algrow(bool(sent["on"]))
+                    self.reply({"hosted": app.hosted()})
                 elif self.path == "/api/channels/restore":
                     app.store.run("UPDATE channels SET active = 1 WHERE id = ?", (sent["id"],))
                     app.checker.wake.set()

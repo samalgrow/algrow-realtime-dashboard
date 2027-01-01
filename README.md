@@ -12,7 +12,7 @@ YouTube Studio shows you one channel at a time. This shows all of them together:
 - **Hourly log:** every day and hour since you started it, which videos got the views, and a download for Excel or Google Sheets
 - **Alerts:** a notification when a video takes off (3 times its usual hour)
 
-It is free with an [Algrow](https://algrow.online) plan. Everything it logs stays on your computer.
+It is free with an [Algrow](https://algrow.online) plan. Everything it logs stays on your computer, unless you ask Algrow to log too.
 
 ## It doesn't link your channels together
 
@@ -21,7 +21,7 @@ If you run several channels and want to keep them apart, this is safe to use wit
 - **No Google or YouTube sign-in.** It never asks for one and has nowhere to enter one. It can't touch your channels.
 - **Only public numbers.** It reads the view counts anyone can see on YouTube, so nothing shows who owns a channel. You can add any channel, yours or not.
 - **YouTube never hears from your computer.** Every number and picture comes through Algrow, and the page is blocked from loading anything from any other site. YouTube can't see that one person is watching these channels.
-- **Your list stays with you.** It is in a file on your computer. Algrow gets the requests, made with your key, and passes nothing about you on to YouTube.
+- **Your list stays with you.** It is in a file on your computer. Algrow gets the requests, made with your key, and passes nothing about you on to YouTube. Only if you switch on "Log while this computer is off" does Algrow store the list, under your account. Nobody else can see it.
 
 One thing to know: clicking a video opens it on YouTube in your browser, like any link.
 
@@ -52,6 +52,7 @@ then open http://localhost:4747 and paste your key. On Windows, type `python` in
 
 - **The log starts when you start it.** YouTube doesn't give out past hours, so the first views show up after about 10 minutes and the graph fills from there.
 - **It logs while the computer is on and awake.** When it was off, the views it missed are shared evenly over those hours and shown paler, marked as estimated.
+- **Or Algrow logs while it is off.** Open "Edit channels" and switch on "Log while this computer is off". Algrow then reads every video of your channels every hour too, and the dashboard fetches the hours it missed when it is back on. Set it up on a new computer with the same account and that log comes back. There are 1,000 spots for channels, first come first served, and up to 50 for one account. Switch it off and Algrow stops.
 - **It is close to live, not to the second.** It checks every 10 minutes, and YouTube itself updates public view counts in steps.
 - **It shows public numbers.** Watch time, click rate and revenue are only in YouTube Studio.
 - **Videos and Shorts are counted.** Past live streams are not.

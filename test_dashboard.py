@@ -407,6 +407,7 @@ class Counting(unittest.TestCase):
 class StandIn(BaseHTTPRequestHandler):
     """Answers like the Algrow API (shapes copied from live answers, 31 Dec 2026)."""
     views, seen = 1000, []
+    hosted, pages, spots, broken = None, {}, 2, False  # the log kept on Algrow: {channel}, {channel: its reads}
 
     def answer(self, body, status=200):
         self.send_response(status)
@@ -419,6 +420,8 @@ class StandIn(BaseHTTPRequestHandler):
         StandIn.seen.append(self.path)
         if self.headers["Authorization"] != "Bearer good":
             return self.answer({"success": False, "code": "invalid_api_key", "error": "Invalid or inactive API key"}, 401)
+        if self.path.startswith("/api/view-log"):
+            return self.view_log("GET")
         if self.path == "/api/my-channels":
             return self.answer({"channels": [{"channel_id": "UCa", "name": "=Mine", "avatar_url": None, "subscriber_count": 5}]})
         if self.path.endswith("/about"):
@@ -427,6 +430,34 @@ class StandIn(BaseHTTPRequestHandler):
         rows = [{"video_id": tab, "title": tab, "published_at": "2026-01-01T00:00:00Z", "view_count": StandIn.views},
                 {"video_id": "rounded", "title": "no date", "view_count": 1_200_000}]
         self.answer({tab: rows})
+
+    def view_log(self, method):
+        if StandIn.hosted is None:
+            return self.answer({"success": False, "code": "not_open", "error": "closed"}, 403)
+        if StandIn.broken:
+            return self.answer({"error": "broken"}, 500)
+        channel = (self.path.split("/") + [""] * 5)[4]
+        if "/reads" in self.path:
+            after = int(self.path.split("after=")[1])
+            if channel not in StandIn.hosted:
+                return self.answer({"error": "not kept"}, 404)
+            left = [r for r in StandIn.pages.get(channel, []) if r["at"] > after]
+            return self.answer({"reads": left[:2], "more": len(left) > 2,
+                                "videos": {v: {"title": v, "kind": "long", "published": T0 - 90 * HOUR} for r in left[:2] for v in r["counts"]}})
+        if method == "PUT":
+            if len(StandIn.hosted) >= StandIn.spots:
+                return self.answer({"error": "full", "code": "full"}, 409)
+            StandIn.hosted.add(channel)
+        if method == "DELETE":
+            StandIn.hosted.discard(channel)
+        self.answer({"spots": StandIn.spots, "spots_left": StandIn.spots - len(StandIn.hosted),
+                     "channels": [{"channel_id": c, "title": f"Kept {c}", "read_at": None} for c in sorted(StandIn.hosted)]})
+
+    def do_PUT(self):
+        self.view_log("PUT")
+
+    def do_DELETE(self):
+        self.view_log("DELETE")
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
@@ -438,6 +469,7 @@ class StandIn(BaseHTTPRequestHandler):
 
 class WholeProgram(unittest.TestCase):
     def setUp(self):
+        StandIn.hosted, StandIn.pages, StandIn.spots, StandIn.broken = None, {}, 2, False
         self.folder = tempfile.TemporaryDirectory()
         self.api = ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
         dashboard.API = f"http://127.0.0.1:{self.api.server_port}"
@@ -462,6 +494,100 @@ class WholeProgram(unittest.TestCase):
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, e.read().decode()
+
+    def log_of(self, channel="UCa"):
+        return {r["hour"]: r["views"] for r in self.app.store.rows("SELECT hour, views FROM log_channels WHERE channel_id = ?", (channel,))}
+
+    def switch(self, on):
+        return json.loads(self.ask("/api/hosted", {"on": on})[1])["hosted"]
+
+    def test_no_switch_while_algrow_keeps_no_logs(self):
+        self.app.save_key("good")
+        self.app.checker.sync()
+        self.assertIsNone(json.loads(self.ask("/api/channels")[1])["hosted"])
+
+    def test_switched_on_off_and_out_of_spots(self):
+        StandIn.hosted = {"UCother"}
+        self.app.store.save_setting("key", "good")
+        for c in ("UCa", "UCb"):
+            self.app.store.add_channel(c, c)
+        self.assertEqual(self.switch(True), {"spots": 2, "spots_left": 0, "waiting": 1, "on": True})
+        self.assertEqual(StandIn.hosted, {"UCother", "UCa"})
+        self.ask("/api/channels/remove", {"id": "UCa"})
+        self.app.checker.sync()
+        self.app.checker.sync()
+        self.assertEqual(StandIn.hosted, {"UCother", "UCb"})  # its spot went to the one that waited
+        self.assertEqual(self.switch(False)["on"], False)
+        self.assertEqual(StandIn.hosted, {"UCother"})  # another computer's channel stays
+        self.app.checker.sync()
+        self.assertEqual(StandIn.hosted, {"UCother"})
+
+    def test_switched_off_without_internet_is_told_later(self):
+        StandIn.hosted = {"UCa"}
+        self.app.store.save_setting("key", "good")
+        self.app.store.save_setting("hosted", "1")
+        self.app.store.add_channel("UCa", "a")
+        StandIn.broken = True
+        self.switch(False)
+        self.assertEqual(StandIn.hosted, {"UCa"})
+        StandIn.broken = False
+        self.app.checker.sync()
+        self.assertEqual(StandIn.hosted, set())
+
+    def off_for_hours(self):
+        """Checked at T0, then off. Algrow read it every hour, and it got all its views in the third one."""
+        StandIn.hosted = {"UCa"}
+        self.app.store.save_setting("key", "good")
+        self.app.store.save_setting("hosted", "1")
+        self.app.store.add_channel("UCa", "a")
+        old = [video(100, "videos"), video(50, "quiet")]
+        for at in (T0 - 600, T0):
+            self.app.store.record("UCa", old, at, True)
+        StandIn.pages = {"UCa": [{"at": T0 + n * HOUR, "missed": [], "counts": c} for n, c in
+                                 ((1, {}), (2, {}), (3, {"videos": 900}), (4, {}), (5, {"new": 7}))]}
+        return self.app.store.rows("SELECT * FROM channels")[0]
+
+    def test_hours_it_was_off_come_from_algrow(self):
+        channel = self.off_for_hours()
+        with unittest.mock.patch("dashboard.time.time", lambda: T0 + 5 * HOUR + 600):
+            self.app.checker.check(channel)
+        log = self.log_of()
+        self.assertEqual(log[T0 + 2 * HOUR], 800)
+        self.assertEqual({h for h in log if h < T0 + 5 * HOUR}, {T0 + 2 * HOUR})
+        self.assertEqual(self.app.store.rows("SELECT * FROM estimated_hours"), [])
+
+    def test_without_it_they_are_estimated(self):
+        channel = self.off_for_hours()
+        self.app.store.save_setting("hosted", "")
+        with unittest.mock.patch("dashboard.time.time", lambda: T0 + 5 * HOUR + 600):
+            self.app.checker.check(channel)
+        self.assertGreater(len(self.app.store.rows("SELECT * FROM estimated_hours")), 4)
+
+    def test_a_broken_log_on_algrow_does_not_stop_the_dashboard(self):
+        channel = self.off_for_hours()
+        StandIn.broken = True
+        with unittest.mock.patch("dashboard.time.time", lambda: T0 + 5 * HOUR + 600):
+            for done in (False, False, True):
+                self.app.checker.check(channel)
+                self.assertEqual(self.app.store.rows("SELECT last_check FROM channels")[0]["last_check"] > T0, done)
+
+    def test_a_video_it_missed_is_not_taken_for_still(self):
+        channel = self.off_for_hours()
+        StandIn.pages["UCa"] = [{"at": T0 + HOUR, "missed": ["videos"], "counts": {}}, {"at": T0 + 2 * HOUR, "missed": [], "counts": {"videos": 300}}]
+        with unittest.mock.patch("dashboard.time.time", lambda: T0 + 2 * HOUR + 600):
+            self.app.checker.check(channel)
+        log = self.log_of()
+        self.assertEqual((log[T0], log[T0 + HOUR]), (100, 100))
+
+    def test_a_new_computer_gets_everything_back(self):
+        StandIn.hosted = {"UCa", "UCkept"}
+        StandIn.pages = {"UCkept": [{"at": T0 + n * HOUR, "missed": [], "counts": {"v": 10 * n}} for n in range(5)]}
+        self.app.save_key("good")
+        self.assertEqual(self.app.store.setting("hosted"), "1")
+        channel = self.app.store.rows("SELECT * FROM channels WHERE id = 'UCkept'")[0]
+        self.assertEqual(channel["title"], "Kept UCkept")
+        self.app.checker.catch_up(channel)
+        self.assertEqual(self.log_of("UCkept"), {T0 + n * HOUR: 10 for n in range(4)})
 
     def test_key_to_log(self):
         self.assertFalse(json.loads(self.ask("/api/live")[1])["has_key"])
@@ -501,7 +627,7 @@ class WholeProgram(unittest.TestCase):
         time.sleep(1)
         self.app.checker.wake.set()
         time.sleep(1)
-        self.assertEqual(len(StandIn.seen), 2)  # one check: its videos and its Shorts
+        self.assertEqual(len([p for p in StandIn.seen if "view-log" not in p]), 2)  # one check: its videos and its Shorts
         self.assertEqual(self.app.store.rows("SELECT error FROM channels")[0]["error"], "Invalid or inactive API key")
 
     def test_a_channel_without_shorts_is_not_asked_for_them(self):

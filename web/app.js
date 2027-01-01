@@ -575,21 +575,38 @@ let kept = [];  // taken off while this is open: they stay where they are, so no
 async function editChannels() {
   const place = new Map(state.live.channels.map((c, i) => [c.id, i]));
   editChannels.place = editChannels.place || place;  // as on the page, and they keep their place while this is open
-  const at = (c) => editChannels.place.get(c.id) ?? 1e6, all = (await ask("/api/channels")).channels.sort((a, b) => at(a) - at(b)), on = (c) => c.active || kept.includes(c.id), group = (title, list) => list.length ? [
+  const at = (c) => editChannels.place.get(c.id) ?? 1e6, answer = await ask("/api/channels"), all = answer.channels.sort((a, b) => at(a) - at(b)), on = (c) => c.active || kept.includes(c.id), group = (title, list) => list.length ? [
     ...(title ? [{ key: title, html: `<p class="group">${title}</p>` }] : []),
     ...list.map((c) => ({ key: c.id, html: `<div class="one${c.active ? "" : " gone"}">${face(c)}<span class="who"><span class="strong cut">${esc(c.title)}</span>${c.active ? "" : '<span class="quiet">Removed, its log is kept</span>'}</span><button class="pill" data-id="${esc(c.id)}" data-active="${c.active}">${c.active ? "Remove" : "Put back"}</button></div>` })),
   ] : [];
   rows($(".those", editor), [...group("", all.filter(on)), ...group("Removed earlier", all.filter((c) => !on(c)))], "div");
+  hosted(answer.hosted);
   const n = all.filter((c) => c.active).length;
   $("h2", editor).textContent = n === 1 ? "1 channel" : `${n} channels`;
 }
+/* The log Algrow keeps too. Not shown while there is none to use. */
+function hosted(h) {
+  const row = $(".hosted", editor), box = $("input", row), full = h && !h.on && !h.spots_left;
+  row.hidden = !h;
+  if (!h) return;
+  box.checked = h.on;
+  box.disabled = full;
+  $(".quiet", row).textContent = full ? `All ${h.spots.toLocaleString()} spots are taken for now`
+    : h.on && h.waiting ? `${h.waiting} ${h.waiting === 1 ? "channel is" : "channels are"} waiting for a spot`
+      : h.on ? "Algrow logs these channels every hour" : `Algrow stores your list. ${h.spots_left.toLocaleString()} spots left.`;
+}
+$(".hosted input", editor).onchange = async (e) => {
+  const box = e.target, on = box.checked;
+  box.disabled = true;
+  try { hosted((await ask("/api/hosted", { on })).hosted); } catch (err) { box.checked = !on; box.disabled = false; toast(err.message); }
+};
 $("#edit").onclick = async () => {
   kept = [];
   editChannels.place = null;
   try { await editChannels(); } catch (e) { return toast(e.message); }
   $(".wrong", editor).hidden = true;
   editor.showModal();
-  $("input", editor).focus();
+  $("form input", editor).focus();
 };
 editor.onclick = async (e) => {
   if (e.target === editor || e.target.closest("[data-close]")) return editor.close();
@@ -609,7 +626,7 @@ editor.onclick = async (e) => {
 editor.onclose = () => { if (state.live && !state.live.channels.length) show(); };
 $("form", editor).onsubmit = async (e) => {
   e.preventDefault();
-  const input = $("input", editor), button = $("form button", editor), wrong = $(".wrong", editor), missed = [];
+  const input = $("form input", editor), button = $("form button", editor), wrong = $(".wrong", editor), missed = [];
   const given = input.value.split(/[\s,]+/).filter(Boolean);
   if (!given.length) return;
   button.disabled = true;

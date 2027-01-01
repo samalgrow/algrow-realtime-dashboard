@@ -4,7 +4,7 @@ const memory = {
   get(name, or) { try { return localStorage.getItem(name) ?? or; } catch { return or; } },
   set(name, value) { try { localStorage.setItem(name, value); } catch { /* private window: forgotten on reload */ } },
 };
-const state = { tab: memory.get("tab", "live"), order: memory.get("order", "climbing"), channel: null, hours: Number(memory.get("hours", 24)), live: null, log: null, open: new Set(), days: new Set(), inside: {}, shown: {},
+const state = { tab: memory.get("tab", "live"), order: memory.get("order", "climbing"), kind: memory.get("kind", ""), channel: null, hours: Number(memory.get("hours", 24)), live: null, log: null, open: new Set(), days: new Set(), inside: {}, shown: {},
   alerts: memory.get("alerts") === "on",
   told: JSON.parse(memory.get("told", "{}")), videos: 60, dates: null };  // [first day, last day] as 2026-12-31, while custom dates are picked
 
@@ -129,6 +129,7 @@ function frame() {
 }
 function slides() {
   pick($("#tabs"), $(`[data-tab=${state.tab}]`));
+  if (!$("#kinds").hidden) pick($("#kinds"), $(`[data-kind="${state.kind}"]`));
   if (!$("#range")) return;
   pick($("#range"), $(state.dates ? "[data-custom]" : `[data-hours="${state.hours}"]`));
   pick($("#order"), $(`[data-order="${order()}"]`));
@@ -289,7 +290,7 @@ function videos(live) {
     list.unshift(say("wait", !live.since ? "Reading your videos…" : `Counting since ${clock(live.since)}. The first views show up ${live.next_check ? `around ${clock(live.next_check + 30)}` : "after the next check"}.`));
   } else if (kind === "climbing" && list.length) {
     if (live.climbing < list.length) list.splice(live.climbing, 0, say("rest", stopped() ? "Most viewed in the 60 minutes before it stopped" : `${live.climbing ? "" : "Nothing is above its usual right now. "}${state.channel || live.channels.length < 2 ? "Most viewed in the last 60 minutes" : "Most viewed in the last 60 minutes, the best of each channel first"}`));
-  } else if (!list.length) list.push({ key: "empty", html: '<p class="empty" data-n></p>', live: [state.dates ? "No views logged on these dates." : "No new views yet."] });
+  } else if (!list.length) list.push({ key: "empty", html: '<p class="empty" data-n></p>', live: [state.dates ? "No views logged on these dates." : state.kind ? `No new views on ${state.kind === "short" ? "Shorts" : "videos"} yet.` : "No new views yet."] });
   // The age is a text of its own row part, so a new hour doesn't redraw the row.
   rows(box, list, "div");
 }
@@ -322,7 +323,7 @@ function log() {
   const box = $(".log", page), data = state.log;
   if (!data?.hours) return;
   if (!box.firstChild) box.innerHTML = '<div class="titles"><h2>Hourly log</h2><a class="pill" download>Download</a></div>';
-  $(".titles a", box).href = `/hourly-views.csv?${query({ channel: state.channel })}`;
+  $(".titles a", box).href = `/hourly-views.csv?${query({ channel: state.channel, kind: state.kind })}`;
   const days = new Map(), list = [];
   for (const h of data.hours) {
     const day = dayOf(h.hour);
@@ -380,17 +381,17 @@ function log() {
 
 /* The log, a week at a time, each from a midnight here. */
 async function readLog() {
-  const channel = state.channel, pages = state.log?.pages || 1, hours = [];
+  const { channel, kind } = state, pages = state.log?.pages || 1, hours = [];
   let before = null, older = null;
   for (let i = 0; i < pages; i++) {
     const from = midnight(dayOf((before || Date.now() / 1000) - 1), -7);
-    const data = await ask(`/api/log?${query({ channel, before, from })}`);
+    const data = await ask(`/api/log?${query({ channel, kind, before, from })}`);
     hours.push(...data.hours);
     older = before = data.older && from;
     if (!older) break;
   }
-  await Promise.all([...state.open].map(async (hour) => { state.inside[hour] = (await ask(`/api/hour?${query({ channel, hour })}`)).videos; }));
-  if (channel !== state.channel || pages < (state.log?.pages || 1)) return;  // a later click asked for something else
+  await Promise.all([...state.open].map(async (hour) => { state.inside[hour] = (await ask(`/api/hour?${query({ channel, kind, hour })}`)).videos; }));
+  if (channel !== state.channel || kind !== state.kind || pages < (state.log?.pages || 1)) return;  // a later click asked for something else
   state.log = { hours, older, pages, version: state.live.version };
   if (state.tab === "log" && page.dataset.view === "main") log();
 }
@@ -409,8 +410,10 @@ function show() {
   const live = state.live;
   if (!live.has_key || state.rekey) return start("key");
   if (!live.channels.length) return editor.open ? undefined : start("channel");
-  live.last_views = live.channels.some((c) => c.views > 0 || c.h1 > 0) || live.views > 0;
+  live.last_views = live.channels.some((c) => c.views > 0 || c.h1 > 0) || live.views > 0 || !!state.kind && live.logged;
   frame();
+  const both = live.kinds.length > 1;
+  if ($("#kinds").hidden === both) { $("#kinds").hidden = !both; slides(); }
   channels();
   const stop = stopped(), fix = $("#fix");
   const when = live.last_check && `${dayOf(live.last_check) === dayOf(live.now) ? "" : `${new Date(live.last_check * 1000).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}, `}${clock(live.last_check)}`;
@@ -442,10 +445,11 @@ async function refresh() {
   const mine = ++turn;
   const tab = state.tab, today = dayOf(Date.now() / 1000), span = tab === "log" ? [today, today] : state.dates;
   const picked = span && { from: midnight(span[0]), to: midnight(span[1], 1) };
-  const live = await ask(`/api/live?${query({ channel: state.channel, hours: state.hours, videos: state.videos, order: order(), ...picked })}`);
+  const live = await ask(`/api/live?${query({ channel: state.channel, kind: state.kind, hours: state.hours, videos: state.videos, order: order(), ...picked })}`);
   if (mine !== turn) return;  // a later click already asked for something else
   if (state.channel && !live.channels.some((c) => c.id === state.channel)) { state.channel = null; return refresh(); }
   if (tab !== state.tab) return;
+  if (state.kind && live.kinds.length < 2) { state.kind = ""; return refresh(); }  // the switch is gone
   live.tab = tab;
   const before = state.live?.tab === tab && order();
   state.live = live;
@@ -470,6 +474,17 @@ function choose(channel) {
   channels();  // the click shows at once, the numbers follow
   tick();
 }
+$("#kinds").onclick = (e) => {
+  const kind = e.target.dataset.kind;
+  if (kind == null || kind === state.kind) return;
+  state.kind = kind;
+  memory.set("kind", kind);
+  state.log = null;
+  state.open.clear();
+  toTop();
+  slides();
+  tick();
+};
 /* Another channel, time or order is another list: it begins at its beginning. */
 function toTop() {
   state.videos = 60;
@@ -479,7 +494,7 @@ async function openHour(hour) {
   delete state.shown[hour];
   if (state.open.has(hour)) state.open.delete(hour);
   else {
-    state.inside[hour] = (await ask(`/api/hour?${query({ channel: state.channel, hour })}`)).videos;
+    state.inside[hour] = (await ask(`/api/hour?${query({ channel: state.channel, kind: state.kind, hour })}`)).videos;
     state.open.add(hour);
   }
   log();

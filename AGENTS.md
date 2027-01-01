@@ -37,6 +37,7 @@ All local, JSON, no login. Times are seconds since 1970 (UTC). Channel ids start
 | Ask | For |
 |---|---|
 | `GET /api/live?channel=UC...&hours=24` | views in the last hour (`h1`) and in the last `hours` (24, 48 or 168: `views`), `h1_change` and `change` = percent more or less than the same hour yesterday and the same time before (null when the log is too short), the same for every channel, views per hour, and the videos. `order=climbing` (default; the first `climbing` of them are above their usual or new), `top` or `newest`. `times` = how many times its usual hour. Leave out `channel` for all of them, add `videos=50` for only the first 50 |
+| `kind=short` or `kind=long` on any of these | only Shorts, or only normal videos |
 | `GET /api/live?from=T&to=T` | the same between two times, most viewed videos first |
 | `GET /api/channels` | every channel, also the removed ones (`active: 0`), and `hosted`: whether Algrow logs them too |
 | `GET /api/log?channel=UC...` | hour by hour, newest first, with each hour's top video. `older` is the `before` of the next page |

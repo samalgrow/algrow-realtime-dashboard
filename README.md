@@ -55,7 +55,7 @@ then open http://localhost:4747 and paste your key. On Windows, type `python` in
 - **Or Algrow logs while it is off.** Open "Edit channels" and switch on "Log while this computer is off". Algrow then reads every video of your channels every hour too, and the dashboard fetches the hours it missed when it is back on. Set it up on a new computer with the same account and that log comes back. There are 1,000 spots for channels, first come first served, and up to 50 for one account. Switch it off and Algrow stops.
 - **It is close to live, not to the second.** It checks every 10 minutes, and YouTube itself updates public view counts in steps.
 - **It shows public numbers.** Watch time, click rate and revenue are only in YouTube Studio.
-- **Videos and Shorts are counted.** Past live streams are not.
+- **Videos and Shorts are counted.** With both on your channels, "All / Videos / Shorts" at the top switches the whole page. Past live streams are not counted.
 - **Channels with more than 1,000 videos:** the newest 30 videos and 30 Shorts are read every 10 minutes and all the others every 6 hours. On smaller channels all the others are read every hour.
 - **Channels with many thousands of videos:** the full list can be too long to read in one go. Then the newest 1,000 videos and 1,000 Shorts are logged.
 

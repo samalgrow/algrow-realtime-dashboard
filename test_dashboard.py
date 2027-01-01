@@ -495,6 +495,34 @@ class WholeProgram(unittest.TestCase):
             with e:
                 return e.code, e.read().decode()
 
+    def test_shorts_switch(self):
+        store, now = self.app.store, int(time.time())
+        store.add_channel("UCa", "a")
+        store.add_channel("UCb", "b")
+        for ago, n in ((60, 0), (30, 1), (2, 2), (1, 3), (0, 4)):
+            for c in ("UCa", "UCb"):
+                store.record(c, [video(100 + 70 * n, f"{c}long", now - 900 * HOUR), video(10 + 9 * n, f"{c}short", now - 900 * HOUR, "short")], now - ago * HOUR, True)
+        for path in ("/api/live?hours=24", "/api/live?hours=48", "/api/live?hours=168", "/api/live?hours=48&channel=UCa", f"/api/live?from={now - 40 * HOUR}&to={now}"):
+            every, long, short = (json.loads(self.ask(f"{path}&kind={k}")[1]) for k in ("", "long", "short"))
+            self.assertEqual(every["kinds"], ["long", "short"])
+            self.assertEqual({v["kind"] for v in short["videos"]}, {"short"})
+            self.assertGreater(short["views"], 0)
+            self.assertLessEqual(abs(every["views"] - long["views"] - short["views"]), 2)
+            self.assertEqual([h["views"] for h in every["hours"]], [a["views"] + b["views"] for a, b in zip(long["hours"], short["hours"])])
+            newest = json.loads(self.ask(f"{path}&kind=short&order=newest")[1])
+            self.assertTrue(newest["videos"] and all(v["kind"] == "short" for v in newest["videos"]))
+        log = {k: json.loads(self.ask(f"/api/log?kind={k}")[1])["hours"] for k in ("", "long", "short")}
+        self.assertEqual([h["views"] for h in log[""]], [a["views"] + b["views"] for a, b in zip(log["long"], log["short"])])
+        hour = next(h["hour"] for h in log["short"] if h["views"])
+        self.assertEqual({v["kind"] for v in json.loads(self.ask(f"/api/hour?hour={hour}&kind=short")[1])["videos"]}, {"short"})
+        self.assertNotIn(",Video,", self.ask("/hourly-views.csv?kind=short")[1])
+        # A log from before the switch is split when it is first opened.
+        want = store.db_rows("SELECT * FROM log_shorts")
+        store.run("DROP TABLE log_shorts")
+        again = dashboard.Store(store.path)
+        self.assertEqual(again.db_rows("SELECT * FROM log_shorts"), want)
+        again.close()
+
     def log_of(self, channel="UCa"):
         return {r["hour"]: r["views"] for r in self.app.store.rows("SELECT hour, views FROM log_channels WHERE channel_id = ?", (channel,))}
 

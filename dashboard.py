@@ -51,6 +51,7 @@ LONGEST = 366 * 24 * HOUR  # the most one graph shows
 DAY = 24 * HOUR
 RISING, RISING_VIEWS = 3, 100  # a video is taking off at 3 times its usual hour, from 100 views an hour
 CLIMBING, CLIMBING_VIEWS = 1.5, 20  # and climbing from here
+CATCH_UP = 1.5 * HOUR     # off for longer than this: ask for the hours Algrow logged meanwhile
 ENOUGH_TO_COMPARE = 50         # fewer views before than this, and a percentage says nothing
 API = os.environ.get("ALGROW_API_URL", "https://api.algrow.online")
 WEB = Path(__file__).parent / "web"
@@ -81,6 +82,9 @@ CREATE TABLE IF NOT EXISTS log (
 CREATE TABLE IF NOT EXISTS log_days (
     day INTEGER NOT NULL, video INTEGER NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (day, video)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS log_channels (
+    hour INTEGER NOT NULL, channel_id TEXT NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (hour, channel_id)) WITHOUT ROWID;
+-- The part of log_channels that is Shorts. The rest is normal videos.
+CREATE TABLE IF NOT EXISTS log_shorts (
     hour INTEGER NOT NULL, channel_id TEXT NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (hour, channel_id)) WITHOUT ROWID;
 -- Hours the dashboard was not running for: their views are spread evenly, not measured.
 CREATE TABLE IF NOT EXISTS estimated_hours (
@@ -147,6 +151,9 @@ class Store:
         old = self.db.execute("SELECT type FROM sqlite_master WHERE name = 'hourly_views'").fetchone()
         if old and old["type"] == "table":
             self._convert()
+        tables = {r["name"] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "log" in tables and "log_shorts" not in tables:
+            self._split_shorts()
         self.db.executescript(SCHEMA)
 
     def _open(self):
@@ -155,6 +162,17 @@ class Store:
         db.execute("PRAGMA temp_store = MEMORY")
         db.execute("PRAGMA cache_size = -32000")
         return db
+
+    def _split_shorts(self):
+        """A log from before the Shorts switch: add up which of its views were Shorts."""
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.execute(re.search(r"CREATE TABLE IF NOT EXISTS log_shorts.*?ROWID", SCHEMA, re.S)[0])
+        self._fill_shorts()
+        self.db.execute("COMMIT")
+
+    def _fill_shorts(self):
+        self.db.execute("""INSERT INTO log_shorts SELECT l.hour, v.channel_id, SUM(l.views) FROM log l
+                           CROSS JOIN videos v ON v.n = l.video WHERE v.kind = 'short' GROUP BY 1, 2""")
 
     def _convert(self):
         """A log from before 1 January 2027 took ten times the room. Nothing old goes until the new one adds up."""
@@ -181,6 +199,7 @@ class Store:
                 raise RuntimeError(f"the converted log doesn't add up: {sums}")
             db.execute("DROP TABLE old_log")
             db.execute("DROP TABLE old_videos")
+            self._fill_shorts()
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:  # a full disk has already undone it
@@ -228,12 +247,13 @@ class Store:
         self.run("""INSERT INTO channels (id, title, avatar, subscribers) VALUES (?, ?, ?, ?)
                     ON CONFLICT (id) DO NOTHING""", (channel_id, title, avatar, subscribers))
 
-    def record(self, channel_id, found, now, full):
-        """Save one check of a channel. `found` = [{id, kind, title, published, views}]."""
+    def record(self, channel_id, found, now, full, gap=GAP):
+        """Save one check of a channel. `found` = [{id, kind, title, published, views}]. `gap`: a longer silence before
+        it makes its hours estimated."""
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self._record(channel_id, found, now, full)
+                self._record(channel_id, found, now, full, gap)
                 self.db.execute("COMMIT")
             except BaseException:
                 if self.db.in_transaction:
@@ -241,7 +261,7 @@ class Store:
                 raise
             self.version += 1
 
-    def _record(self, channel_id, found, now, full):
+    def _record(self, channel_id, found, now, full, gap):
         db = self.db
         channel = db.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
         first, last = channel["first_check"], channel["last_check"]
@@ -290,7 +310,7 @@ class Store:
                           lower_at = ? WHERE n = ?""", (owner, v["title"], views, now, since, low, low_at, old["n"]))
         self._add(gains)
         db.execute("DELETE FROM estimated_hours WHERE channel_id = ? AND hour > ?", (channel_id, now))  # a clock that ran fast
-        if last and now - last > GAP:
+        if last and now - last > gap:
             db.executemany("INSERT OR IGNORE INTO estimated_hours VALUES (?, ?)",
                            [(channel_id, hour) for hour in range(hour_of(last), now, HOUR)])
         db.execute("""UPDATE channels SET first_check = COALESCE(first_check, ?), last_check = ?,
@@ -298,14 +318,20 @@ class Store:
                    (now, now, full, now, channel_id))
 
     def _add(self, gains):
-        days, channels, latest = {}, {}, {}
+        days, channels, shorts, latest = {}, {}, {}, {}
+        ids = list({n for _, n, _ in gains})
+        short = {r[0] for i in range(0, len(ids), 500) for r in self.db.execute(
+            f"SELECT n FROM videos WHERE kind = 'short' AND n IN ({','.join('?' * len(ids[i:i + 500]))})", ids[i:i + 500])}
         for (owner, n, hour), views in gains.items():
             days[hour - hour % DAY, n] = days.get((hour - hour % DAY, n), 0) + views
             channels[hour, owner] = channels.get((hour, owner), 0) + views
+            if n in short:
+                shorts[hour, owner] = shorts.get((hour, owner), 0) + views
             latest[n] = max(latest.get(n, 0), hour)
         for table, key, rows in (("log", "hour, video", [(h, n, x) for (_, n, h), x in gains.items()]),
                                  ("log_days", "day, video", [(*k, x) for k, x in days.items()]),
-                                 ("log_channels", "hour, channel_id", [(*k, x) for k, x in channels.items()])):
+                                 ("log_channels", "hour, channel_id", [(*k, x) for k, x in channels.items()]),
+                                 ("log_shorts", "hour, channel_id", [(*k, x) for k, x in shorts.items()])):
             self.db.executemany(f"INSERT INTO {table} VALUES (?, ?, ?) ON CONFLICT ({key}) DO UPDATE SET views = views + excluded.views", rows)
         self.db.executemany("UPDATE videos SET gained = ? WHERE n = ?", [(h, n) for n, h in latest.items()])
 
@@ -330,10 +356,10 @@ class Algrow:
                 wait = 60 - (now - self.sent[0])
             time.sleep(wait)
 
-    def call(self, path, body=None, key=None, raw=False):
+    def call(self, path, body=None, key=None, raw=False, method=None):
         self._wait_turn()
         request = urllib.request.Request(
-            API + path, data=json.dumps(body).encode() if body is not None else None,
+            API + path, data=json.dumps(body).encode() if body is not None else None, method=method,
             headers={"Authorization": f"Bearer {key or self.store.setting('key')}", "Content-Type": "application/json",
                      "User-Agent": "algrow-realtime-dashboard/1.0"})
         try:
@@ -376,6 +402,8 @@ class Checker:
         self.tried = {}  # channel id: when it was last asked for, so one that fails also waits its 10 minutes
         self.tried_full, self.sizes = {}, {}  # sizes: channel id -> (place in EVERY_VIDEO, since when)
         self.no_picture = {}  # id: when it was last asked for
+        self.behind = {}  # channel id: times in a row Algrow's log could not be read
+        self.hosted = None  # the log kept on Algrow: its answer to /api/view-log, None while there is none to use
 
     def start(self):
         for step in (self.newest, self.everything, self.get_pictures):
@@ -417,10 +445,14 @@ class Checker:
         """The newest videos. A channel with no Shorts (or only Shorts) is asked for the other kind once an hour."""
         self.tried[channel["id"]] = time.time()
         try:
+            caught_up = self.catch_up(channel)
+            if caught_up:
+                channel = self.store.rows("SELECT * FROM channels WHERE id = ?", (channel["id"],))[0]
             kinds = {r["kind"] for r in self.store.rows("SELECT DISTINCT kind FROM videos WHERE channel_id = ?",
                                                         (channel["id"],))} if channel["last_full"] else None
             tabs = [tab for tab, kind in (("videos", "long"), ("shorts", "short")) if not kinds or kind in kinds]
-            self.store.record(channel["id"], self.api.videos(channel["id"], NEWEST, tabs), int(time.time()), False)
+            self.store.record(channel["id"], self.api.videos(channel["id"], NEWEST, tabs), int(time.time()), False,
+                              CATCH_UP if caught_up else GAP)
         except Exception as e:
             self.failed(channel, e)
 
@@ -446,6 +478,65 @@ class Checker:
             return
         self.store.record(channel["id"], found, int(time.time()), True)
 
+    def catch_up(self, channel):
+        """Log the hours this computer was off from the reads Algrow kept, each as if it was made here. True if any."""
+        if not self.store.setting("hosted") or self.since(channel["last_check"]) < CATCH_UP:
+            return False
+        after, known, more, any_read = channel["last_check"] or 0, None, True, False
+        while more:
+            try:
+                page = self.api.call(f"/api/view-log/channels/{channel['id']}/reads?after={after}")
+            except ApiError as e:
+                # Going on without it spreads the missed views evenly over those hours, so it gets three tries.
+                self.behind[channel["id"]] = self.behind.get(channel["id"], 0) + 1
+                if e.status in (403, 404) or e.status and self.behind[channel["id"]] > 2:
+                    return any_read
+                raise
+            if known is None:
+                known = {v["id"]: v for v in self.store.rows(
+                    "SELECT id, kind, title, published, views FROM videos WHERE channel_id = ?", (channel["id"],))}
+            for read in page["reads"]:
+                for vid, views in read["counts"].items():
+                    known[vid] = {"id": vid, **page["videos"][vid], "views": views}
+                missed = set(read["missed"])
+                self.store.record(channel["id"], [v for v in known.values() if v["id"] not in missed], read["at"], True, CATCH_UP)
+                after, any_read = read["at"], True
+            more = page["more"] and page["reads"]
+        self.behind.pop(channel["id"], None)
+        return any_read
+
+    def sync(self):
+        """Ask Algrow about the log it keeps, and have it keep the channels shown here while that is switched on."""
+        if not self.store.setting("key"):
+            return
+        drop = json.loads(self.store.setting("hosted_drop") or "[]")
+        try:
+            answer, waiting = self.api.call("/api/view-log"), 0
+            there, active = {c["channel_id"] for c in answer["channels"]}, {c["id"] for c in self.channels()}
+            on = self.store.setting("hosted")
+            for c in drop:
+                if c in there and not (on and c in active):
+                    answer = self.api.call(f"/api/view-log/channels/{c}", method="DELETE")
+            if drop:
+                self.store.save_setting("hosted_drop", "")
+            for c in sorted(active - there) if on else ():
+                try:
+                    answer = self.api.call(f"/api/view-log/channels/{c}", method="PUT")
+                except ApiError as e:
+                    if e.status != 409:
+                        raise
+                    waiting += 1
+        except ApiError as e:
+            if e.status in (403, 404):
+                self.hosted = None
+            return
+        self.hosted = {"spots": answer["spots"], "spots_left": answer["spots_left"], "waiting": waiting}
+
+    def drop(self, ids):
+        """Have Algrow stop logging these. Kept until it has heard it."""
+        before = json.loads(self.store.setting("hosted_drop") or "[]")
+        self.store.save_setting("hosted_drop", json.dumps(sorted({*before, *ids})))
+
     def full_due(self, channel):
         if not channel["last_check"]:
             return False  # its newest videos come first
@@ -457,6 +548,7 @@ class Checker:
 
     def newest(self):
         self.wake.clear()
+        self.sync()
         # A channel just added is read now; the others keep their own 10 minutes.
         due = [c for c in self.channels() if self.since(c["last_check"], self.tried.get(c["id"])) >= CHECK_EVERY - 30]
         self.running = bool(due)
@@ -561,11 +653,12 @@ class Views:
             SELECT v.*, {last(1)} AS h1, {last(24)} AS h24, {last(48)} AS h48
             FROM log l JOIN v ON v.n = l.video
             WHERE l.hour >= (SELECT MIN(ends) FROM v) - 49 * 3600 GROUP BY v.n""")
-        channels = {}
+        sums = {None: {}, "long": {}, "short": {}}
         for v in videos:
-            sums = channels.setdefault(v["channel_id"], [0, 0, 0])
-            for i, k in enumerate(("h1", "h24", "h48")):
-                sums[i] += v[k]
+            for kind in (None, v["kind"]):
+                of_channel = sums[kind].setdefault(v["channel_id"], [0, 0, 0])
+                for i, k in enumerate(("h1", "h24", "h48")):
+                    of_channel[i] += v[k]
             # How many times its usual hour (the day before this one) it runs at, once there are 6 hours to say so.
             usual_hours = min(23, (v["ends"] - HOUR - max(v.pop("first_check"), v["published"] or 0)) / HOUR)
             before = v["h24"] - v["h1"]
@@ -575,9 +668,15 @@ class Views:
             del v["n"], v["ends"]
         videos = [v for v in videos if v["h48"] > 0]
         videos.sort(key=lambda v: (-v["h1"], -v["h24"], v["id"]))
-        return videos, {c: [round(x) for x in sums] for c, sums in channels.items()}
+        return videos, {kind: {c: [round(x) for x in n] for c, n in channels.items()} for kind, channels in sums.items()}
 
-    def live(self, channel_id, hours, start=None, end=None, limit=None, order=None):
+    @staticmethod
+    def _hours_of(kind):
+        """The views of each channel in each hour: all of them, or only its Shorts or its normal videos."""
+        return {None: "log_channels", "short": "log_shorts", "long": """(SELECT hour, channel_id, views FROM log_channels
+                UNION ALL SELECT hour, channel_id, -views FROM log_shorts)"""}[kind]
+
+    def live(self, channel_id, hours, start=None, end=None, limit=None, order=None, kind=None):
         """The last `hours` hours, or the hours from `start` up to `end` for dates the user picked. `order` of the
         videos: climbing (far above their usual hour, or new), top (most views in that time) or newest."""
         now = self.asked = int(time.time())
@@ -589,18 +688,19 @@ class Views:
             first = max(min(hour_of(start + HOUR - 1), stop - HOUR), stop - LONGEST)
         picked = start is not None
         order = order if order in ("top", "newest") or not picked else "top"
-        answer = self.once(("live", channel_id, first, stop, picked, order),
-                           lambda: self._live(channel_id, first, stop, picked, order))
+        answer = self.once(("live", channel_id, first, stop, picked, order, kind),
+                           lambda: self._live(channel_id, first, stop, picked, order, kind))
         return {**answer, "videos": answer["videos"][:limit], "now": now,
                 "checking": self.checker.running, "next_check": self.checker.next_check}
 
-    def _live(self, channel_id, first, stop, picked_dates, order):
-        videos, sums = self._latest_once()
+    def _live(self, channel_id, first, stop, picked_dates, order, kind):
+        every_video, sums = self._latest_once()
+        videos, sums = [v for v in every_video if kind in (None, v["kind"])], sums[kind]
         channels = self.store.rows("""SELECT id, title, subscribers, first_check, last_check, error
                                       FROM channels WHERE active = 1 ORDER BY title COLLATE NOCASE""")
         n = (stop - first) // HOUR
-        views, compared = self._compared(first, stop, None if picked_dates else n)
-        _, compared_hour = self._compared(first, stop, 1)
+        views, compared = self._compared(first, stop, None if picked_dates else n, kind)
+        _, compared_hour = self._compared(first, stop, 1, kind)
         for c in channels:
             c["avatar"] = (self.store.pictures / f"{c['id']}.jpg").exists()
             c["h1"] = sums.get(c["id"], [0])[0]
@@ -614,16 +714,18 @@ class Views:
         ids = [c["id"] for c in picked]
         marks = ",".join("?" * len(ids))
         total = {r["hour"]: r["views"] for r in self.store.each(
-            f"""SELECT hour, SUM(views) AS views FROM log_channels
+            f"""SELECT hour, SUM(views) AS views FROM {self._hours_of(kind)}
                 WHERE hour >= ? AND hour < ? AND channel_id IN ({marks}) GROUP BY hour""", [first, stop, *ids])}
         estimated = {r["hour"] for r in self.store.each(
             f"SELECT DISTINCT hour FROM estimated_hours WHERE channel_id IN ({marks}) AND hour >= ? AND hour < ?", [*ids, first, stop])}
         since = min((c["first_check"] for c in picked if c["first_check"]), default=None)
         last_check = max((c["last_check"] or 0 for c in picked), default=0) or None
-        shown, climbing = self._videos(channel_id, first, stop, None if picked_dates else n, order, videos, last_check or 0)
+        shown, climbing = self._videos(channel_id, first, stop, None if picked_dates else n, order, videos, last_check or 0, kind)
         return {
             "version": self.store.version, "has_key": bool(self.store.setting("key")), "since": since, "channels": channels,
-            "last_check": last_check,
+            "last_check": last_check, "logged": bool(self.store.rows("SELECT 1 FROM log LIMIT 1")),
+            "kinds": [k for k in ("long", "short") if self.store.rows("""SELECT 1 FROM videos v JOIN channels c
+                ON c.id = v.channel_id AND c.active = 1 WHERE v.kind = ? LIMIT 1""", (k,))],
             **{f"h{n}": sum(sums.get(c, [0, 0, 0])[i] for c in ids) for i, n in enumerate((1, 24, 48))},
             "h1_change": self._change([compared_hour.get(c) for c in ids]),
             "views": sum(total.values()) if picked_dates else sum(c["views"] for c in picked),
@@ -631,10 +733,10 @@ class Views:
             "hours": [{"hour": h, "views": total.get(h, 0), "estimated": h in estimated,
                        "before": since is None or h + HOUR <= since} for h in range(first, stop, HOUR)],
             "order": order or "climbing", "videos": shown, "videos_total": len(shown), "climbing": climbing,
-            "rising": [v for v in videos if (v["times"] or 0) >= RISING and v["h1"] >= RISING_VIEWS],
+            "rising": [v for v in every_video if (v["times"] or 0) >= RISING and v["h1"] >= RISING_VIEWS],
         }
 
-    def _compared(self, first, stop, n):
+    def _compared(self, first, stop, n, kind=None):
         """Views of each channel in the time shown, and {channel: (views, views in as much time before it)}.
 
         `n` = the last n hours, None = from `first` to `stop`. The comparison ends at the channel's last full read, when
@@ -656,7 +758,7 @@ class Views:
                           f"MAX(1.0, MIN(3600.0, {last} - l.hour)))" for a, b in spans)
         rows = self.store.db_rows(f"""
             SELECT c.id, c.first_check <= {begins} AND {full} > {now - BIG_FULL_EVERY - HOUR} AS enough, {parts}
-            FROM log_channels l CROSS JOIN channels c ON c.id = l.channel_id
+            FROM {self._hours_of(kind)} l CROSS JOIN channels c ON c.id = l.channel_id
             WHERE l.hour > {low - HOUR} AND l.hour < {high} AND c.active = 1 GROUP BY c.id""")
         return {r[0]: round(r[2]) for r in rows}, {r[0]: (r[3], r[4]) for r in rows if r[1]}
 
@@ -667,7 +769,7 @@ class Views:
         now, before = sum(p[0] for p in pairs), sum(p[1] for p in pairs)
         return round((now / before - 1) * 100) if before >= ENOUGH_TO_COMPARE else None
 
-    def _videos(self, channel_id, first, stop, n, order, latest, last_check):
+    def _videos(self, channel_id, first, stop, n, order, latest, last_check, kind):
         """The videos in the order asked for, and how many at the top are climbing."""
         now = {v["id"]: v for v in latest}
         gained = {v["id"]: v[f"h{n}"] for v in latest} if n in (24, 48) else None
@@ -675,13 +777,13 @@ class Views:
             shown = self.store.rows(f"""
                 SELECT v.id, v.channel_id, c.title AS channel, v.kind, v.title, v.published, v.views
                 FROM videos v JOIN channels c ON c.id = v.channel_id AND c.active = 1
-                {"WHERE v.channel_id = ?" if channel_id else ""} ORDER BY v.published DESC, v.id""", [channel_id] if channel_id else [])
+                WHERE ? IN ('', v.channel_id) AND ? IN ('', v.kind) ORDER BY v.published DESC, v.id""", [channel_id or "", kind or ""])
         elif gained is None:
-            shown = self._top(channel_id, first, stop)
+            shown = self._top(channel_id, first, stop, kind)
         else:
             shown = [v for v in latest if channel_id in (None, v["channel_id"])]
         if gained is None:
-            gained = {v["id"]: v["gained"] for v in (self._top(channel_id, first, stop) if order == "newest" else shown)}
+            gained = {v["id"]: v["gained"] for v in (self._top(channel_id, first, stop, kind) if order == "newest" else shown)}
         shown = [{**v, "h1": now.get(v["id"], {}).get("h1", 0), "times": now.get(v["id"], {}).get("times"),
                   "gained": gained.get(v["id"], 0)} for v in shown]
         if order == "newest":
@@ -709,17 +811,20 @@ class Views:
             self.kept["latest"] = self._latest()
         return self.kept["latest"]
 
-    def _of(self, channel_id):
-        """The videos to count: one channel's, or those of every channel on the dashboard."""
+    def _of(self, channel_id, kind=None):
+        """The videos to count: one channel's, or those of every channel on the dashboard. Of one kind, or both."""
+        if kind:
+            of, args = self._of(channel_id)
+            return f"{of} AND video IN (SELECT n FROM videos WHERE kind = ?)", [*args, kind]
         if channel_id:
             return "video IN (SELECT n FROM videos WHERE channel_id = ?)", [channel_id]
         if self.store.rows("SELECT 1 FROM channels WHERE active = 0 LIMIT 1"):
             return "video IN (SELECT n FROM videos WHERE channel_id IN (SELECT id FROM channels WHERE active = 1))", []
         return "1", []
 
-    def _top(self, channel_id, first, stop):
+    def _top(self, channel_id, first, stop, kind=None):
         """Every video with views in the hours picked, the most first. Whole days come added up."""
-        of, args = self._of(channel_id)
+        of, args = self._of(channel_id, kind)
         day, last_day = first + -first % DAY, stop - stop % DAY
         if day >= last_day:
             day = last_day = stop
@@ -732,17 +837,17 @@ class Views:
             JOIN videos v ON v.n = g.video JOIN channels c ON c.id = v.channel_id
             ORDER BY g.gained DESC, v.id""", [first, day, *args, day, last_day, *args, last_day, stop, *args])
 
-    def log(self, channel_id, before, start=None, days=7):
+    def log(self, channel_id, before, start=None, days=7, kind=None):
         """Hours newest first: views, the video that gained most, and whether the hour was measured."""
         end = hour_of(before + HOUR - 1) if before else hour_of(int(time.time())) + HOUR
         if start is None:
             # From a midnight, so a day is never split over two pages and its total is the whole day's.
             start = int(datetime.fromtimestamp(end - days * DAY).replace(hour=0, minute=0, second=0).timestamp())
         start = hour_of(start + HOUR - 1)
-        return self.once(("log", channel_id, start, end), lambda: self._log(channel_id, start, end))
+        return self.once(("log", channel_id, start, end, kind), lambda: self._log(channel_id, start, end, kind))
 
-    def _log(self, channel_id, start, end):
-        of, args = self._of(channel_id)
+    def _log(self, channel_id, start, end, kind):
+        of, args = self._of(channel_id, kind)
         # SQLite answers `video` from the same row as MAX(views).
         found = {r["hour"]: r for r in self.store.rows(f"""
             SELECT g.hour, g.views, g.videos, v.id, v.title, g.gained FROM (
@@ -761,14 +866,14 @@ class Views:
                 hours.append({**row, "estimated": hour in estimated})
         return {"hours": hours, "older": start if first and hour_of(first) < start else None}
 
-    def hour(self, channel_id, hour):
-        of, args = self._of(channel_id)
-        return self.once(("hour", channel_id, hour), lambda: {"videos": self.store.rows(f"""
+    def hour(self, channel_id, hour, kind=None):
+        of, args = self._of(channel_id, kind)
+        return self.once(("hour", channel_id, hour, kind), lambda: {"videos": self.store.rows(f"""
             SELECT v.id, v.title, v.kind, c.title AS channel, l.views AS gained FROM log l
             JOIN videos v ON v.n = l.video JOIN channels c ON c.id = v.channel_id
             WHERE l.hour = ? AND {of} ORDER BY l.views DESC, v.id""", [hour, *args])})
 
-    def csv(self, channel_id, start=0, end=1 << 40):
+    def csv(self, channel_id, start=0, end=1 << 40, kind=None):
         """The log as a spreadsheet, a piece at a time: a year of it doesn't fit in memory."""
         out = io.StringIO()
         sheet = csv.writer(out)
@@ -778,7 +883,7 @@ class Views:
             """A title that starts like a formula must not run as one when the file is opened in a spreadsheet."""
             return "'" + value if value and value[0] in "=+-@\t\r" else value
 
-        of, args = self._of(channel_id)
+        of, args = self._of(channel_id, kind)
         names = {r["n"]: (r["channel_id"], text(r["channel"]), text(r["title"]), "Short" if r["kind"] == "short" else "Video",
                           f"https://www.youtube.com/watch?v={r['id']}")
                  for r in self.store.each("""SELECT v.n, v.id, v.channel_id, v.kind, v.title, c.title AS channel
@@ -814,10 +919,27 @@ class App:
         self.store.save_setting("key", key)
         for c in mine:
             self.store.add_channel(c["channel_id"], c["name"], c.get("avatar_url"), c.get("subscriber_count"))
+        try:  # a log kept on Algrow comes back on a new computer, before the first check here
+            kept = self.api.call("/api/view-log", key=key)["channels"]
+        except ApiError:
+            kept = []
+        for c in kept:
+            self.store.add_channel(c["channel_id"], c["title"] or c["channel_id"])
+        if kept:
+            self.store.save_setting("hosted", "1")
         self.checker.tried.clear()
         self.checker.tried_full.clear()
         self.checker.no_picture.clear()
         self.checker.wake.set()
+
+    def keep_on_algrow(self, on):
+        self.store.save_setting("hosted", "1" if on else "")
+        if not on:
+            self.checker.drop([c["id"] for c in self.store.rows("SELECT id FROM channels")])
+        self.checker.sync()
+
+    def hosted(self):
+        return self.checker.hosted and {**self.checker.hosted, "on": bool(self.store.setting("hosted"))}
 
     def add(self, text):
         try:
@@ -873,7 +995,7 @@ def handler(app, hosts):
                 return
             url = urllib.parse.urlparse(self.path)
             asked = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
-            channel = asked.get("channel") or None
+            channel, kind = asked.get("channel") or None, asked.get("kind") if asked.get("kind") in ("long", "short") else None
             try:
                 if url.path in FILES:
                     name, kind = FILES[url.path]
@@ -888,16 +1010,17 @@ def handler(app, hosts):
                     dates = (int(asked["from"]), int(asked["to"])) if "from" in asked else (None, None)
                     self.reply(app.views.live(channel, min(max(int(asked.get("hours", 48)), 1), 168), *dates,
                                               limit=max(int(asked["videos"]), 1) if "videos" in asked else None,
-                                              order=asked.get("order")))
+                                              order=asked.get("order"), kind=kind))
                 elif url.path == "/api/channels":
                     rows = app.store.rows("SELECT id, title, active FROM channels ORDER BY title COLLATE NOCASE")
-                    self.reply({"channels": [{**c, "avatar": (app.store.pictures / f"{c['id']}.jpg").exists()} for c in rows]})
+                    self.reply({"channels": [{**c, "avatar": (app.store.pictures / f"{c['id']}.jpg").exists()} for c in rows],
+                                "hosted": app.hosted()})
                 elif url.path == "/api/log":
-                    self.reply(app.views.log(channel, *(int(asked[k]) if asked.get(k) else None for k in ("before", "from"))))
+                    self.reply(app.views.log(channel, *(int(asked[k]) if asked.get(k) else None for k in ("before", "from")), kind=kind))
                 elif url.path == "/api/hour":
-                    self.reply(app.views.hour(channel, int(asked["hour"])))
+                    self.reply(app.views.hour(channel, int(asked["hour"]), kind))
                 elif url.path == "/hourly-views.csv":
-                    pieces = app.views.csv(channel, int(asked.get("from", 0)), int(asked.get("to", 1 << 40)))
+                    pieces = app.views.csv(channel, int(asked.get("from", 0)), int(asked.get("to", 1 << 40)), kind)
                     self.close_connection = True  # its end is the end of the file
                     self.send_response(200)
                     for name, value in (("Content-Type", "text/csv; charset=utf-8"), ("Connection", "close"),
@@ -931,7 +1054,13 @@ def handler(app, hosts):
                     self.reply({"id": app.add(sent["channel"].strip())})
                 elif self.path == "/api/channels/remove":
                     app.store.run("UPDATE channels SET active = 0 WHERE id = ?", (sent["id"],))
+                    if app.store.setting("hosted"):
+                        app.checker.drop([sent["id"]])
+                        app.checker.wake.set()
                     self.reply({"ok": True})
+                elif self.path == "/api/hosted":
+                    app.keep_on_algrow(bool(sent["on"]))
+                    self.reply({"hosted": app.hosted()})
                 elif self.path == "/api/channels/restore":
                     app.store.run("UPDATE channels SET active = 1 WHERE id = ?", (sent["id"],))
                     app.checker.wake.set()

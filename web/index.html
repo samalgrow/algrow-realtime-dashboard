@@ -16,6 +16,12 @@
     <button data-tab="live">Live</button>
     <button data-tab="log">Hourly log</button>
   </div>
+  <div class="switch" id="kinds" hidden>
+    <span class="slide"></span>
+    <button data-kind="">All</button>
+    <button data-kind="long">Videos</button>
+    <button data-kind="short">Shorts</button>
+  </div>
   <span class="quiet cut" id="checked"></span>
   <button class="pill" id="fix" hidden></button>
   <button class="round" id="bell"></button>
@@ -28,6 +34,7 @@
   <div class="titles"><h2>Channels</h2><button class="pill" data-close>Done</button></div>
   <form><div class="field"><input placeholder="@handle or link, one or more" aria-label="Add channels" autocomplete="off" spellcheck="false"><button class="pill main">Add</button></div>
     <p class="wrong" hidden></p></form>
+  <label class="hosted" hidden><span class="who"><span class="strong">Log while this computer is off</span><span class="quiet"></span></span><input type="checkbox" role="switch"></label>
   <div class="those scroll"></div>
 </dialog>
 <script src="/app.js"></script>
